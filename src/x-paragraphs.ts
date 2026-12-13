@@ -1,7 +1,7 @@
-import { OWNED, sourceSnapshot } from './reddit';
+import { OWNED, sourceSnapshot, X_POST_TEXT } from './reddit';
 export interface XParagraphs { snapshot: HTMLDivElement; ranges: Range[]; separators: Range[] }
 export function xParagraphs(root: HTMLElement): XParagraphs | undefined {
-  if (!root.matches('[data-testid="tweetText"]')) return;
+  if (!root.matches(X_POST_TEXT)) return;
   const segments: { node: Text | HTMLBRElement; start: number; end: number }[] = [];
   let text = '';
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);

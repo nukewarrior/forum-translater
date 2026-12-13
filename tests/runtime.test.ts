@@ -858,3 +858,29 @@ it('keeps displayed translations on cache clear but requests again for remounted
   expect(translate).toHaveBeenCalledTimes(2);
   expect(document.body.textContent).toContain('清除后');
 });
+
+it.each(['text-body', 'text-lead'])('tracks originals and native translation toggles on modern X %s posts', async style => {
+  vi.stubGlobal('location', new URL('https://x.com/example/status/123'));
+  const link = style === 'text-lead' ? 'aria-current="page"' : 'id="post-time"';
+  document.body.innerHTML = `<div data-navigation-stop><article>
+    <a href="/example/status/987/photo/1"></a>
+    <div><svg data-icon="icon-logo-grok"></svg><button>显示原文</button></div>
+    <div dir="auto" class="whitespace-pre-wrap ${style}"><span>TypeScript API 已更新</span></div>
+    <a ${link} href="/example/status/123">Today</a>
+    <div class="text-body" dir="auto">Author name</div>
+  </article></div>`;
+  const text = document.querySelector<HTMLElement>('.whitespace-pre-wrap');
+  if (!text) throw new Error('Missing text');
+  expect(reddit.contentIdentity(text)).toBe('x:status:123');
+  const translate = vi.spyOn(service, 'section').mockResolvedValueOnce('第一段').mockResolvedValueOnce('第二段');
+  runtime = new RedditRuntime(service.settings, service);
+  expect(Observer.instances[0]?.targets.size).toBe(0);
+  text.lang = 'en'; text.textContent = 'First paragraph\n\nSecond paragraph';
+  await settle(); Observer.instances[0]?.emit(text); await settle();
+  expect(translate.mock.calls.map(call => call[0])).toEqual(['First paragraph', 'Second paragraph']);
+  expect(text.textContent).toContain('第一段');
+  expect(text.textContent).toContain('第二段');
+  text.removeAttribute('lang'); text.textContent = 'TypeScript API 已更新'; await settle();
+  expect(document.querySelector('.ft-translation')).toBeNull();
+  expect(translate).toHaveBeenCalledTimes(2);
+});

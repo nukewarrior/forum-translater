@@ -2,7 +2,7 @@ import { redditContext } from './reddit-context';
 import { xParagraphs } from './x-paragraphs';
 import { FeedDeduplicator } from './feed-deduplicator';
 import { TabTitle } from './tab-title';
-import { closestContent, contentIdentity, discover, feedTitleLink, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot } from './reddit';
+import { closestContent, contentIdentity, discover, feedTitleLink, isNativeXTranslation, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot, X_POST } from './reddit';
 import { OriginalVisibility } from './original-visibility';
 import { isXSite, loadTranslationOnly, type Kind, type Settings, type TranslationTheme } from './settings';
 import { TranslationService } from './translation/service';
@@ -112,7 +112,7 @@ export class RedditRuntime {
         if (container) this.roots.add(container);
       } else if (record.type === 'attributes') this.roots.add(target);
       if (record.attributeName === 'href') {
-        const container = target.closest('article[data-testid="tweet"],shreddit-post,.thing.link,[data-testid="post-container"]');
+        const container = target.closest(`${X_POST},shreddit-post,.thing.link,[data-testid="post-container"]`);
         if (container) this.roots.add(container);
       }
     }
@@ -130,7 +130,7 @@ export class RedditRuntime {
     for (const node of event.composedPath()) {
       if (!(node instanceof Element)) continue;
       if (node.closest(OWNED)) return;
-      const owner = node.closest('article[data-testid="tweet"],shreddit-comment,.thing.comment,[data-testid="comment"],details');
+      const owner = node.closest(`${X_POST},shreddit-comment,.thing.comment,[data-testid="comment"],details`);
       if (!owner) continue;
       this.roots.add(owner); this.schedule(); return;
     }
@@ -203,10 +203,14 @@ export class RedditRuntime {
         const feedTitle = kind === 'title' && isRedditFeedTitle(candidate.element);
         if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
         const known = this.entries.get(candidate.element);
+        if (/^zh(?:-|$)/i.test(candidate.element.lang) || isNativeXTranslation(candidate.element)) {
+          if (known) this.remove(known);
+          continue;
+        }
         const missingBox = known && known.state !== 'idle'
           && (!known.box?.isConnected || known.inlineBoxes.some(part => !part.isConnected));
         if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element)
-          && !/^zh(?:-|$)/i.test(candidate.element.lang) && !missingBox) {
+          && !missingBox) {
           if (known.state !== 'done') { if (isReadable(known.element)) this.start(known); else this.cancel(known); }
           continue;
         }
@@ -215,7 +219,6 @@ export class RedditRuntime {
         const signature = snapshot.innerHTML;
         const identity = contentIdentity(element);
         const existing = this.entries.get(element);
-        if (/^zh(?:-|$)/i.test(element.lang)) { if (existing) this.remove(existing); continue; }
         const restored = missingBox && existing?.signature === signature && existing.identity === identity
           ? existing.completed : undefined;
         if (existing && (existing.signature !== signature || existing.identity !== identity || missingBox)) this.remove(existing);
