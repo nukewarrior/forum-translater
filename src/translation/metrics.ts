@@ -37,9 +37,11 @@ export function measureRequest(kind: string, info: Record<string, string | numbe
     usage: value => {
       if (!value || typeof value !== 'object') return;
       const usage = value as Record<string, unknown>;
-      if (number(usage.input_tokens)) sample.inputTokens = usage.input_tokens;
-      if (number(usage.output_tokens)) sample.outputTokens = usage.output_tokens;
-      const details = usage.input_tokens_details;
+      const input = usage.input_tokens ?? usage.prompt_tokens;
+      const output = usage.output_tokens ?? usage.completion_tokens;
+      if (number(input)) sample.inputTokens = input;
+      if (number(output)) sample.outputTokens = output;
+      const details = usage.input_tokens_details ?? usage.prompt_tokens_details;
       if (details && typeof details === 'object') {
         const record = details as Record<string, unknown>;
         if (number(record.cached_tokens)) sample.cachedTokens = record.cached_tokens;

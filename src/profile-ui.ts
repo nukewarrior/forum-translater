@@ -59,15 +59,33 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
   let dirty = false;
   let message = '';
   let models: string[] = [];
-  let keyShown = false;
+  let savedBaseUrl = draft.ai.baseUrl;
+  let replacementKey = '';
+  let clearKey = false;
   let request: AbortController | undefined;
   let disposed = false;
 
+  function cancelRequest(): void {
+    request?.abort(); request = undefined;
+    message = '';
+    host.querySelector('.ft-message')?.remove();
+  }
+  function resetEditor(): void {
+    cancelRequest();
+    savedBaseUrl = draft.ai.baseUrl; replacementKey = ''; clearKey = false; models = [];
+  }
+  function editedAi(): TranslationProfile['ai'] {
+    if (draft.ai.apiKey && !replacementKey && !clearKey && draft.ai.baseUrl !== savedBaseUrl
+      && (!draft.ai.baseUrl || !savedBaseUrl || new URL(draft.ai.baseUrl).origin !== new URL(savedBaseUrl).origin)) {
+      throw new Error('服务地址已跨域，请重新输入密钥或选择清除密钥');
+    }
+    return { ...draft.ai, apiKey: replacementKey || (clearKey ? '' : draft.ai.apiKey) };
+  }
   function setSelected(id: string): void {
     if (dirty && !confirm('放弃未保存的 Profile 修改？')) return;
     const profile = listProfiles().profiles.find(item => item.id === id);
     if (!profile) return;
-    selectedId = id; draft = copy(profile); dirty = false; models = []; message = ''; render();
+    selectedId = id; draft = copy(profile); resetEditor(); dirty = false; render();
   }
   function render(): void {
     if (disposed) return;
@@ -94,8 +112,8 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
           <label>API Base URL<input data-field="baseUrl" value="${escape(draft.ai.baseUrl)}" placeholder="https://api.example.com/v1">
             <div class="ft-muted">仅 HTTPS 或本机 loopback HTTP；自动拼接协议路径</div></label>
           <label>API Key（可留空）<div class="ft-inline">
-            <input data-field="apiKey" type="${keyShown ? 'text' : 'password'}" autocomplete="off" value="${escape(draft.ai.apiKey)}">
-            <button type="button" data-action="show-key">${keyShown ? '隐藏' : '显示'}</button>
+            <input data-field="apiKey" type="password" autocomplete="new-password" placeholder="${clearKey ? '保存后清除密钥' : draft.ai.apiKey ? '已配置，留空保留原密钥' : '可留空'}">
+            <button type="button" data-action="clear-key" ${draft.ai.apiKey ? '' : 'disabled'}>${clearKey ? '撤销清除' : '清除密钥'}</button>
           </div></label>
           <label>模型 ID<div class="ft-inline">
             <input data-field="model" list="ft-profile-models" value="${escape(draft.ai.model)}" placeholder="选择或手动填写">
@@ -121,6 +139,8 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
         </div>
         <div class="ft-muted">${dirty ? '● 存在未保存的修改' : '当前标签页立即生效；其他标签页下次导航或刷新时更新。'}</div>
       </div>`;
+    const keyInput = host.querySelector<HTMLInputElement>('[data-field="apiKey"]');
+    if (keyInput) keyInput.value = replacementKey;
   }
   function readFields(): void {
     host.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-field]').forEach(input => {
@@ -131,7 +151,7 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
       if (field === 'name') draft.name = String(value);
       else if (field === 'provider' && ['google','microsoft','ai'].includes(String(value))) draft.provider = value as TranslationProvider;
       else if (field === 'baseUrl') draft.ai.baseUrl = String(value);
-      else if (field === 'apiKey') draft.ai.apiKey = String(value);
+      else if (field === 'apiKey') replacementKey = String(value).trim();
       else if (field === 'model') draft.ai.model = String(value);
       else if (field === 'prompt') draft.ai.prompt = String(value);
       else if (field === 'protocol' && (value === 'responses' || value === 'chat-completions')) draft.ai.protocol = value;
@@ -153,7 +173,8 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
         if (!Number.isInteger(draft.ai.tokensPerMinute) || draft.ai.tokensPerMinute < 0 || draft.ai.tokensPerMinute > 1000000)
           throw new Error('TPM 超出允许范围');
       }
-      draft = copy(upsertProfile(draft)); selectedId = draft.id; dirty = false; message = '配置保存成功';
+      if (selectedId === listProfiles().activeId && draft.provider === 'ai') validateAiProfile(draft.ai);
+      draft = copy(upsertProfile({ ...draft, ai: editedAi() })); resetEditor(); selectedId = draft.id; dirty = false; message = '配置保存成功';
       if (selectedId === listProfiles().activeId) onChanged();
       render(); return true;
     } catch (error) {
@@ -162,13 +183,16 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
   }
   const onInput = (event: Event): void => {
     if (!(event.target instanceof Element) || !event.target.hasAttribute('data-field')) return;
-    readFields(); dirty = true;
+    cancelRequest(); readFields(); dirty = true;
   };
   const onChange = (event: Event): void => {
     const el = event.target;
     if (!(el instanceof HTMLElement)) return;
+    if (el.dataset.field === 'baseUrl') {
+      models = []; host.querySelector('datalist')?.replaceChildren();
+    }
     if (el.dataset.field === 'provider' || el.dataset.field === 'protocol') {
-      readFields(); dirty = true; render();
+      cancelRequest(); readFields(); dirty = true; render();
     }
   };
   host.addEventListener('input', onInput);
@@ -180,10 +204,10 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
     if (action === 'select') { setSelected(target.dataset.id ?? ''); return; }
     if (action === 'new') {
       if (dirty && !confirm('放弃未保存的 Profile 修改？')) return;
-      draft = makeProfile('google', '新建 Profile'); selectedId = draft.id; dirty = true; message = ''; models = []; render(); return;
+      draft = makeProfile('google', '新建 Profile'); resetEditor(); selectedId = draft.id; dirty = true; render(); return;
     }
-    if (action === 'show-key') {
-      readFields(); keyShown = !keyShown; render(); return;
+    if (action === 'clear-key') {
+      cancelRequest(); replacementKey = ''; clearKey = !clearKey; dirty = true; render(); return;
     }
     if (action === 'save') { save(); return; }
     if (action === 'activate') {
@@ -194,7 +218,7 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
     }
     if (action === 'clone') {
       if (dirty && !confirm('放弃未保存的修改并复制已保存的 Profile？')) return;
-      draft = copy(cloneProfile(selectedId)); selectedId = draft.id; dirty = false; message = '已复制，API Key 需要单独填写'; render(); return;
+      draft = copy(cloneProfile(selectedId)); resetEditor(); selectedId = draft.id; dirty = false; message = '已复制，API Key 需要单独填写'; render(); return;
     }
     if (action === 'remove') {
       const state = listProfiles();
@@ -203,7 +227,7 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
       if (!confirm('确定删除此 Profile？删除后无法恢复其专属配置与 API Key。')) return;
       try {
         removeProfile(selectedId, replacement?.id);
-        selectedId = listProfiles().activeId; draft = copy(activeProfile()); dirty = false; message = 'Profile 已删除';
+        selectedId = listProfiles().activeId; draft = copy(activeProfile()); resetEditor(); dirty = false; message = 'Profile 已删除';
         if (state.activeId !== listProfiles().activeId) onChanged();
         render();
       } catch (error) { message = error instanceof Error ? error.message : '删除失败'; render(); }
@@ -216,20 +240,25 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
       const controller = request;
       try {
         validateAiProfile(action === 'models' ? { ...draft.ai, model: 'models' } : draft.ai);
+        const ai = editedAi();
         message = action === 'test' ? '正在验证真实翻译请求…' : '正在获取模型…'; render();
         if (action === 'models') {
-          const response = await requestJson(normalizeAiBaseUrl(draft.ai.baseUrl) + '/models', controller.signal, undefined, draft.ai.apiKey);
+          const response = await requestJson(normalizeAiBaseUrl(ai.baseUrl) + '/models', controller.signal, undefined, ai.apiKey);
+          if (controller.signal.aborted) return;
           const items = response && typeof response === 'object' && 'data' in response ? response.data : [];
           if (!Array.isArray(items)) throw new Error('模型列表格式不正确');
           models = [...new Set(items.flatMap(item => item && typeof item === 'object' && 'id' in item && typeof item.id === 'string' ? [item.id] : []))].sort();
           message = models.length ? '成功获取 ' + models.length + ' 个模型' : '未获取到模型，可手动填写';
         } else {
-          const translated = await translateAi('Hello world!', draft.ai, controller.signal);
+          const translated = await translateAi('Hello world!', ai, controller.signal);
+          if (controller.signal.aborted) return;
           message = '连接测试成功：' + translated.slice(0, 80);
         }
       } catch (error) {
         if (controller.signal.aborted) return;
-        message = (error instanceof Error ? error.message : '请求失败') + '；请检查接口、协议、模型或油猴权限';
+        const reason = error instanceof Error ? error.message : '请求失败';
+        const secret = replacementKey || draft.ai.apiKey;
+        message = (secret ? reason.replaceAll(secret, '[已隐藏]') : reason) + '；请检查接口、协议、模型或油猴权限';
       }
       render();
     }

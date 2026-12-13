@@ -307,6 +307,13 @@ export const aiEntries = (sections: readonly AiSection[]): string => {
 };
 export interface AiSection { text: string; context?: TranslationContext; group?: string }
 
+// Only a normally completed response can carry independently validated sections.
+export class InvalidSectionsError extends Error {
+  constructor(readonly translations: readonly string[]) {
+    super('AI 译文占位符不匹配或缺少段落，请重试本段');
+  }
+}
+
 export function translateAi(source: string, ai: AiProfile, signal: AbortSignal, onPartial?: (text: string) => void, context?: TranslationContext): Promise<string> {
   validateAiProfile(ai);
   return translateAiBatch([{ text: source, ...(context ? { context } : {}) }], ai, signal, (_index, text) => onPartial?.(text)).then(values => values[0] ?? '');
@@ -329,7 +336,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
       if (partial?.complete && partial.value.trim() && translationProtectedTokensMatch(entry.text, partial.value)) publishTranslation(index, partial.value, true);
     });
   };
-  const decodeValues = (raw: string): string[] => {
+  const decodeValues = (raw: string): string[] | InvalidSectionsError => {
     const values: unknown = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
     if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('AI 译文段落不匹配');
     const record = values as Record<string, unknown>;
@@ -340,8 +347,8 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
       publishTranslation(index, value, true);
       return value;
     });
-    if (Object.keys(values).length !== entries.length) throw new Error('AI 译文段落不匹配');
-    if (invalidTranslation) throw new Error('AI 译文占位符不匹配');
+    if (Object.keys(record).some(key => !entries.some(entry => entry.id === key))) throw new Error('AI 译文段落不匹配');
+    if (invalidTranslation) return new InvalidSectionsError(translations);
     return translations;
   };
   return new Promise((resolve, reject) => {
@@ -349,6 +356,10 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
     let settled = false;
     let handle: { abort(): void } | undefined;
     const metric = measureRequest('translation', { sections: sections.length, model: ai.model, effort: ai.reasoningEffort ?? 'low', fast: ai.fastMode === true });
+    const completeBatch = (values: string[] | InvalidSectionsError): void => {
+      if (values instanceof InvalidSectionsError) { reject(values); return; }
+      metric.content(); metric.finish(true); resolve(values);
+    };
     markContent = () => metric.content();
     const stream = ai.protocol === 'chat-completions'
       ? new ChatCompletionStreamDecoder(() => metric.milestone('first-output-delta'), usage => metric.usage(usage))
@@ -418,8 +429,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
             clearTimeout(watchdog);
             terminalTimer = setTimeout(() => {
               if (settled) return;
-              metric.finish(true);
-              finish(() => resolve(values));
+              finish(() => completeBatch(values));
             }, 1500);
           }
           if (entries.some((_entry, index) => !published.get(index)?.complete)) {
@@ -472,7 +482,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
           const raw = isStream ? stream.push(responseText, true) : ai.protocol === 'chat-completions' ? decodeChatCompletion(responseText) : decodeResponse(responseText);
           if (isStream && !stream.done) throw new Error('AI 响应未完整结束');
           if (!isStream) metric.usage((JSON.parse(responseText) as { usage?: unknown }).usage);
-          const values = decodeValues(raw); metric.content(); metric.finish(true); resolve(values);
+          completeBatch(decodeValues(raw));
         } catch (error) {
           preserveCompletedTranslations(stream.content);
           reject(error instanceof Error && !(error instanceof SyntaxError) ? error : new Error('AI 返回的 JSON 无法解析'));

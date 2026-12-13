@@ -20,3 +20,21 @@ it('recognizes permalink duplicates and restores them on a post detail route', (
   vi.stubGlobal('location', new URL('https://old.reddit.com/r/test/comments/abc/title/'));
   feed.reconcile(); expect(document.querySelector('[data-ft-duplicate]')).toBeNull();
 });
+
+it('ignores text and style changes but detects new cards and changed post IDs', () => {
+  document.body.innerHTML = '<shreddit-post id="t3_a"><p>Text</p></shreddit-post>';
+  const post = document.querySelector('shreddit-post');
+  if (!post) throw new Error('Missing post');
+  const observer = new MutationObserver(() => undefined);
+  const feed = new FeedDeduplicator();
+  observer.observe(document.body, { childList: true, attributes: true, subtree: true });
+  try {
+    post.setAttribute('style', 'color: red');
+    post.append('New text');
+    expect(observer.takeRecords().some(record => feed.affectsFeed(record))).toBe(false);
+    post.id = 't3_b';
+    expect(observer.takeRecords().some(record => feed.affectsFeed(record))).toBe(true);
+    post.remove();
+    expect(observer.takeRecords().some(record => feed.affectsFeed(record))).toBe(true);
+  } finally { observer.disconnect(); }
+});

@@ -106,3 +106,12 @@ it('skips short simplified/traditional Chinese and ignores URLs and mentions in 
   }
   for (const text of ['Hello', '今日は晴天', '한국어', 'Bonjour']) expect(translationBlockNeedsTranslation(text, true)).toBe(true);
 });
+
+it('keeps text around nested lists and paragraphs exactly once', () => {
+  const root = document.createElement('div');
+  root.innerHTML = '<ul><li>Main<ul><li>Reason</li></ul>End</li></ul><blockquote>Before<p>Quote</p>After</blockquote>';
+  for (let i = 0; i < 2; i++) {
+    expect(translationSectionPlans(root).map(plan => plan.text))
+      .toEqual(['Main', 'Reason', 'End', 'Before', 'Quote', 'After']);
+  }
+});

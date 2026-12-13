@@ -6,7 +6,7 @@ import { isRedditHomeFeedRoute, OWNED } from './reddit';
 import { normalizeSettings, type Settings } from './settings';
 export function mountControls(read: () => Settings, save: (settings: Settings) => void, clearCache: () => void, onProfileChanged?: () => void): () => void {
   const host = document.createElement('div'); host.dataset.ftOwned = 'controls'; host.hidden = true; document.body.append(host);
-  const shadow = host.attachShadow({ mode: 'open' });
+  const shadow = host.attachShadow({ mode: 'closed' });
   const style = document.createElement('style');
   // Layout and palette adapted from the WSL Image Insight settings panel.
   style.textContent = `
@@ -48,6 +48,7 @@ export function mountControls(read: () => Settings, save: (settings: Settings) =
   const dialog = document.createElement('dialog'); dialog.setAttribute('aria-label', `${isXSite() ? 'X' : 'Reddit'} 翻译设置`); shadow.append(dialog);
   const panel = document.createElement('form'); panel.className = 'panel'; panel.hidden = true; panel.setAttribute('aria-label', `${isXSite() ? 'X' : 'Reddit'} 翻译设置`); dialog.append(panel); panel.noValidate = true;
   function render(): void {
+    disposeProfiles?.(); fontControls?.destroy();
     panel.replaceChildren(); const current = read();
     const header = document.createElement('header');
     const brand = document.createElement('span'); brand.className = 'brand'; brand.textContent = '译';
@@ -112,10 +113,13 @@ export function mountControls(read: () => Settings, save: (settings: Settings) =
     const status = document.createElement('p'); status.setAttribute('role', 'status'); footer.append(status);
     const actions = document.createElement('div'); actions.className = 'actions'; footer.append(actions);
     const submit = document.createElement('button'); submit.type = 'submit'; submit.textContent = '保存并应用'; submit.className = 'primary'; actions.append(submit);
-    const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '清除本站译文缓存'; clear.onclick = () => { clearCache(); status.textContent = '本站缓存已清除，已显示的译文保留。'; }; cache.append(clear);
+    const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '清除本站译文缓存'; clear.onclick = () => {
+      try { clearCache(); status.textContent = '本站缓存已清除，已显示的译文保留。'; }
+      catch { status.textContent = '清除缓存失败，请检查油猴存储后重试。'; }
+    }; cache.append(clear);
     const close = document.createElement('button'); close.type = 'button'; close.textContent = '关闭'; close.onclick = () => setOpen(false); actions.append(close);
     panel.onsubmit = event => {
-      event.preventDefault(); const next = { ...current };
+      event.preventDefault(); const next = { ...read() };
       if (fontControls && !fontControls.valid()) { activate('fonts'); fontSection?.querySelector<HTMLInputElement>('input:invalid')?.reportValidity(); return; }
       next.fonts = fontControls?.read() ?? current.fonts;
       next.translationTheme = theme.value as TranslationTheme;

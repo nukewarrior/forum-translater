@@ -126,3 +126,48 @@ describe('translation gateway and cache', () => {
     expect(await service.section('⟦0⟧', 'x', 'visible', new AbortController().signal)).toBe('⟦0⟧'); expect(request).not.toHaveBeenCalled();
   });
 });
+
+it('merges tab writes and discards stale pending entries after a site clear', () => {
+  const first = service.cache;
+  const second = new TranslationCache();
+  first.set('first', '甲'); second.set('second', '乙');
+  first.flush(); second.flush();
+  const merged = new TranslationCache();
+  expect(merged.get('first')).toBe('甲');
+  expect(merged.get('second')).toBe('乙');
+  const generation = second.syncGeneration();
+  second.set('pending', '丙');
+  first.clear(); first.set('fresh', '丁'); first.flush();
+  second.set('in-flight', '迟到的结果', generation);
+  second.flush();
+  expect(second.get('second')).toBeUndefined();
+  const after = new TranslationCache();
+  expect(after.get('pending')).toBeUndefined();
+  expect(after.get('in-flight')).toBeUndefined();
+  expect(after.get('fresh')).toBe('丁');
+});
+
+it('includes source keys in the cache size budget', () => {
+  const key = 'a'.repeat(500000);
+  service.cache.set(key, '译文');
+  expect(service.cache.get(key)).toBeUndefined();
+});
+
+it('preserves the rolling quota while replacing route tasks', async () => {
+  service.destroy(); vi.useFakeTimers();
+  service = new TranslationService(DEFAULTS, new TranslationCache());
+  try {
+    const request = (key: string) => service.tasks.request({
+      key, serviceKey: 'limited', priority: 'visible', signal: new AbortController().signal,
+      quota: { requestsPerMinute: 1, tokensPerMinute: 0 },
+    }, () => Promise.resolve(key));
+    await request('first');
+    service.resetPending();
+    const done = vi.fn();
+    const next = request('next').then(done);
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2); await next;
+    expect(done).toHaveBeenCalledWith('next');
+  } finally { vi.useRealTimers(); }
+});

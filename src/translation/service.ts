@@ -2,7 +2,7 @@ import { withTranslationRetry } from './retry';
 import { TRANSLATION_PROMPT_VERSION } from './translation-prompt';
 import { normalizeAiBaseUrl, type Settings } from '../settings';
 import { siteKey } from '../site-storage';
-import type { TranslationTaskPriority } from './translation-task-manager';
+import { TranslationQuotaGate, type TranslationTaskPriority } from './translation-task-manager';
 import { TranslationWorkerController } from './worker-controller';
 export { splitText } from './worker-controller';
 import { cacheHit, measureRequest } from './metrics';
@@ -16,8 +16,13 @@ export class TranslationCache {
   private readonly key = siteKey('translations:v1');
   private values = new Map<string, CacheEntry>();
   private timer: ReturnType<typeof setTimeout> | undefined;
-  constructor() {
+  private readonly generationKey = this.key + ':generation';
+  private generation = GM_getValue<number>(this.generationKey, 0);
+  private dirty = new Set<string>();
+  constructor() { this.reload(); }
+  private reload(): void {
     const stored: unknown = GM_getValue(this.key, []);
+    this.values.clear();
     if (Array.isArray(stored)) for (const item of stored) {
       if (!Array.isArray(item) || typeof item[0] !== 'string') continue;
       const entry = item[1] as Partial<CacheEntry> | null;
@@ -25,7 +30,17 @@ export class TranslationCache {
     }
     this.trim();
   }
+  syncGeneration(): number {
+    const current = GM_getValue<number>(this.generationKey, 0);
+    if (current !== this.generation) {
+      this.generation = current;
+      this.dirty.clear();
+      this.reload();
+    }
+    return current;
+  }
   get(key: string): string | undefined {
+    this.syncGeneration();
     const item = this.values.get(key);
     if (!item) return;
     if (item.expires <= Date.now()) { this.values.delete(key); return; }
@@ -37,21 +52,40 @@ export class TranslationCache {
     return [...this.values].filter(([key, entry]) => key.startsWith(prefix) && entry.expires > Date.now())
       .map(([key, entry]) => [key, entry.text]);
   }
-  set(key: string, text: string): void {
+  set(key: string, text: string, generation?: number): void {
+    const current = this.syncGeneration();
+    if (generation !== undefined && generation !== current) return;
+    this.dirty.add(key);
     this.values.delete(key); this.values.set(key, { text, expires: Date.now() + TTL }); this.trim();
     this.timer ??= setTimeout(() => this.flush(), 600);
   }
   private trim(): void {
-    let size = [...this.values.values()].reduce((sum, entry) => sum + entry.text.length, 0);
+    let size = [...this.values].reduce((sum, [key, entry]) => sum + key.length + entry.text.length, 0);
     for (const [key, entry] of this.values) {
       if (this.values.size <= 500 && size <= 500000) break;
-      this.values.delete(key); size -= entry.text.length;
+      this.values.delete(key); this.dirty.delete(key); size -= key.length + entry.text.length;
     }
   }
-  clear(): void { this.values.clear(); this.flush(); }
+  clear(): void {
+    clearTimeout(this.timer); this.timer = undefined;
+    this.values.clear(); this.dirty.clear();
+    GM_setValue(this.key, []);
+    this.generation = GM_getValue<number>(this.generationKey, 0) + 1;
+    GM_setValue(this.generationKey, this.generation);
+  }
   flush(): void {
     clearTimeout(this.timer); this.timer = undefined;
-    try { GM_setValue(this.key, [...this.values]); } catch { /* cache quota must not break reading */ }
+    this.syncGeneration();
+    if (!this.dirty.size) return;
+    // A tab owns only its new entries. Merge them into the latest site snapshot.
+    const changed = [...this.values].filter(([key]) => this.dirty.has(key));
+    this.reload();
+    for (const [key, entry] of changed) {
+      this.values.delete(key); this.values.set(key, entry); this.dirty.add(key);
+    }
+    this.trim();
+    try { GM_setValue(this.key, [...this.values]); this.dirty.clear(); }
+    catch { /* Keep pending entries for the next flush if storage is full. */ }
   }
 }
 export class TranslationService {
@@ -63,8 +97,8 @@ export class TranslationService {
   get tasks(): TranslationWorkerController['tasks'] { return this.worker.tasks; }
   private priorities = new Map<string, TranslationTaskPriority>();
   private pendingKeys = new Map<string, Set<string>>();
-  constructor(readonly settings: Settings, readonly cache: TranslationCache) {
-    this.worker = new TranslationWorkerController(settings.ai);
+  constructor(readonly settings: Settings, readonly cache: TranslationCache, private readonly quota = new TranslationQuotaGate()) {
+    this.worker = new TranslationWorkerController(settings.ai, quota);
   }
   promote(owner: string, priority: 'visible' | 'interactive'): void {
     this.priorities.set(owner, priority);
@@ -95,6 +129,7 @@ export class TranslationService {
     } finally { metric.finish(success); }
   }
   private async translateSection(text: string, owner: string, priority: TranslationTaskPriority, signal: AbortSignal, onPartial?: (text: string) => void, context?: TranslationContext): Promise<string> {
+    const generation = this.cache.syncGeneration();
     const values: string[] = [];
     for (const source of this.worker.preprocess(text, this.settings.provider === 'ai')) {
       signal.throwIfAborted();
@@ -132,7 +167,7 @@ export class TranslationService {
                 if (active?.controller === controller) active.partial = partial;
                 for (const callback of this.partialListeners.get(key) ?? []) callback(partial);
               })
-              .then(value => { controller.signal.throwIfAborted(); const translated = this.worker.format(source, value); this.cache.set(key, translated); return translated; })
+              .then(value => { controller.signal.throwIfAborted(); const translated = this.worker.format(source, value); this.cache.set(key, translated, generation); return translated; })
               .finally(() => { if (this.aiInflight.get(key)?.controller === controller) this.aiInflight.delete(key); });
             inflight = { controller, promise }; this.aiInflight.set(key, inflight);
           } else {
@@ -162,7 +197,7 @@ export class TranslationService {
           const metric = measureRequest(this.settings.provider); let success = false;
           try {
             const translated = await translate(source, this.settings, requestSignal, partial => { metric.content(); for (const callback of this.partialListeners.get(key) ?? []) callback(partial); }, context);
-            requestSignal.throwIfAborted(); this.cache.set(key, translated); success = true; return translated;
+            requestSignal.throwIfAborted(); this.cache.set(key, translated, generation); success = true; return translated;
           } finally { metric.finish(success); }
         }); }, signal));
       } finally { keys.delete(key); listeners.delete(listener); if (!listeners.size && this.partialListeners.get(key) === listeners) this.partialListeners.delete(key); }
@@ -170,5 +205,5 @@ export class TranslationService {
     return this.worker.format(text, values.join(''));
   }
   destroy(): void { for (const entry of this.aiInflight.values()) entry.controller.abort(); this.aiInflight.clear(); this.worker.destroy(); this.partialListeners.clear(); this.priorities.clear(); this.pendingKeys.clear(); this.foregroundOwner = undefined; this.cache.flush(); }
-  resetPending(): void { this.destroy(); this.worker = new TranslationWorkerController(this.settings.ai); }
+  resetPending(): void { this.destroy(); this.worker = new TranslationWorkerController(this.settings.ai, this.quota); }
 }

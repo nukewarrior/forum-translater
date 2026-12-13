@@ -805,3 +805,56 @@ it('reuses persisted Article paragraphs across normal, expanded and restored vie
   await settle();
   expect(otherArticle).toHaveBeenCalledTimes(2);
 });
+
+it.each(['', '<span></span>'])('discovers late text in an initially empty tweet (%s)', async markup => {
+  document.body.innerHTML = `<div data-testid="tweetText">${markup}</div>`;
+  const tweet = document.querySelector<HTMLElement>('[data-testid="tweetText"]');
+  if (!tweet) throw new Error('Missing tweet');
+  vi.spyOn(service, 'section').mockResolvedValue('动态推文');
+  runtime = new RedditRuntime(service.settings, service);
+  (tweet.firstElementChild ?? tweet).textContent = 'Late content'; await settle();
+  expect(Observer.instances[0]?.targets.has(tweet)).toBe(true);
+  Observer.instances[0]?.emit(tweet); await settle();
+  expect(tweet.nextElementSibling?.textContent).toBe('动态推文');
+});
+
+it('restores removed inline boxes without requesting completed sections again', async () => {
+  document.body.innerHTML = '<shreddit-post><div slot="text-body"><p>First</p><p>Second</p></div></shreddit-post>';
+  const root = document.querySelector<HTMLElement>('[slot="text-body"]');
+  if (!root) throw new Error('Missing post');
+  const translate = vi.spyOn(service, 'section').mockResolvedValueOnce('第一段').mockResolvedValueOnce('第二段');
+  runtime = new RedditRuntime({ ...service.settings, translationOnly: true }, service);
+  Observer.instances[0]?.emit(root); await settle();
+  root.querySelector('[data-ft-owned="translation"]')?.remove(); await settle();
+  expect([...root.querySelectorAll('[data-ft-owned="translation"]')].map(part => part.textContent)).toEqual(['第一段', '第二段']);
+  expect(translate).toHaveBeenCalledTimes(2);
+});
+
+it('places the feed retry outside the native navigation link', async () => {
+  vi.stubGlobal('location', new URL('https://www.reddit.com/'));
+  title().setAttribute('href', '/r/test/comments/first/hello/');
+  vi.spyOn(service, 'section').mockRejectedValueOnce(new Error('offline')).mockResolvedValue('标题');
+  runtime = new RedditRuntime({ ...service.settings, redditFeedTitle: true }, service);
+  Observer.instances[0]?.emit(title()); await settle();
+  const retry = document.querySelector<HTMLButtonElement>('button[data-ft-owned="translation-status"]');
+  expect(retry?.closest('a')).toBeNull();
+  retry?.click(); await settle();
+  expect(retry?.isConnected).toBe(false);
+  expect(document.querySelector('a.ft-feed-title')?.textContent).toBe('标题');
+});
+
+it('keeps displayed translations on cache clear but requests again for remounted posts', async () => {
+  const stored = new Map<string, unknown>();
+  vi.stubGlobal('GM_getValue', (key: string, fallback: unknown) => stored.get(key) ?? fallback);
+  vi.stubGlobal('GM_setValue', (key: string, value: unknown) => { stored.set(key, value); });
+  const markup = document.body.innerHTML;
+  const translate = vi.spyOn(service, 'section').mockResolvedValueOnce('清除前').mockResolvedValueOnce('清除后');
+  runtime = new RedditRuntime(service.settings, service);
+  Observer.instances[0]?.emit(title()); await settle();
+  service.cache.clear(); runtime.clearParagraphCache();
+  expect(document.body.textContent).toContain('清除前');
+  document.body.innerHTML = markup; await settle();
+  Observer.instances[0]?.emit(title()); await settle();
+  expect(translate).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).toContain('清除后');
+});

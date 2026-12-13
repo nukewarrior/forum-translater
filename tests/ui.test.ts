@@ -8,7 +8,15 @@ import { activeProfile, listProfiles } from '../src/profile-store';
 let destroy: (() => void) | undefined;
 let storage: Map<string, unknown>;
 let nextMenu: number;
+let controls: ShadowRoot | undefined;
 beforeEach(() => {
+  controls = undefined;
+  const attach = Element.prototype.attachShadow;
+  vi.spyOn(Element.prototype, 'attachShadow').mockImplementation(function (this: Element, init: ShadowRootInit) {
+    const root = attach.call(this, init);
+    if (this.matches('[data-ft-owned="controls"]')) controls = root;
+    return root;
+  });
   storage = new Map(); nextMenu = 0;
   vi.stubGlobal('crypto', webcrypto);
   vi.stubGlobal('GM_getValue', (key: string, fallback: unknown) => storage.get(key) ?? fallback);
@@ -32,7 +40,7 @@ function open(): ShadowRoot {
   const menu = vi.mocked(GM_registerMenuCommand).mock.calls.find(([title]) => title.includes('翻译设置'));
   if (!menu) throw new Error('Missing settings menu');
   menu[1]();
-  const shadow = document.querySelector('[data-ft-owned="controls"]')?.shadowRoot;
+  const shadow = controls;
   if (!shadow) throw new Error('Missing controls shadow');
   return shadow;
 }
@@ -110,6 +118,43 @@ describe('translation profile settings', () => {
     expect(activeProfile().ai.protocol).toBe('chat-completions');
     expect(onChanged).toHaveBeenCalled();
   });
+  it('keeps the newly activated profile on outer submit and never refills its saved key', () => {
+    const save = vi.fn();
+    destroy = mountControls(loadSettings, save, vi.fn());
+    const shadow = open();
+    expect(shadow.mode).toBe('closed');
+    const click = (action: string): void => shadow.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)?.click();
+    click('new'); setField(shadow, 'provider', 'ai');
+    setField(shadow, 'baseUrl', 'https://example.com'); setField(shadow, 'model', 'test');
+    setField(shadow, 'apiKey', 'fixture'); click('save'); click('activate');
+    expect(shadow.querySelector<HTMLInputElement>('[data-field="apiKey"]')?.value).toBe('');
+    expect(shadow.innerHTML).not.toContain('fixture');
+    setField(shadow, 'model', ''); click('save');
+    expect(activeProfile().ai.model).toBe('test');
+    setField(shadow, 'model', 'updated'); click('save');
+    expect(activeProfile().ai.apiKey).toBe('fixture');
+    setField(shadow, 'baseUrl', 'https://another.example.com'); click('save');
+    expect(activeProfile().ai.baseUrl).toBe('https://example.com');
+    click('clear-key'); click('save');
+    expect(activeProfile().ai.apiKey).toBe('');
+    shadow.querySelector('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ provider: 'ai', profileId: activeProfile().id }));
+  });
+  it('cancels a model lookup when selecting another profile', async () => {
+    const abort = vi.fn();
+    let request: GmRequestOptions | undefined;
+    vi.stubGlobal('GM_xmlhttpRequest', (options: GmRequestOptions) => { request = options; return { abort }; });
+    destroy = mountControls(loadSettings, vi.fn(), vi.fn());
+    const shadow = open();
+    shadow.querySelector<HTMLButtonElement>('[data-action="new"]')?.click();
+    setField(shadow, 'provider', 'ai'); setField(shadow, 'baseUrl', 'https://example.com');
+    shadow.querySelector<HTMLButtonElement>('[data-action="models"]')?.click();
+    shadow.querySelector<HTMLButtonElement>('[data-action="select"]')?.click();
+    expect(abort).toHaveBeenCalledOnce();
+    request?.onload?.({ status: 200, responseText: '{"data":[{"id":"old-model"}]}' });
+    await Promise.resolve();
+    expect(shadow.textContent).not.toContain('成功获取');
+  });
   it('duplicates a profile with new identity and forbids deleting the last one', () => {
     destroy = mountControls(() => ({ ...DEFAULTS }), vi.fn(), vi.fn());
     const shadow = open();
@@ -143,7 +188,7 @@ describe('Reddit homepage settings access', () => {
     expect(button).toBeTruthy();
     expect(button?.hidden).toBe(false);
     button?.click();
-    const dialog = document.querySelector<HTMLElement>('[data-ft-owned="controls"]')?.shadowRoot?.querySelector('dialog');
+    const dialog = controls?.querySelector('dialog');
     expect(dialog?.open).toBe(true);
     expect(dialog?.textContent).toContain('翻译配置');
     expect(dialog?.textContent).toContain('我的 Profile');

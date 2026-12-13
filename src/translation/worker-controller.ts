@@ -1,7 +1,7 @@
 import type { AiProfile } from '../settings';
 import { AiBatcher } from './ai-batcher';
 import { validateTranslation } from './provider';
-import { TranslationTaskManager } from './translation-task-manager';
+import { TranslationQuotaGate, TranslationTaskManager } from './translation-task-manager';
 import { ScrollIdleQueue } from '../scroll-idle-queue';
 
 // Split without cutting protected tokens or Unicode characters.
@@ -23,10 +23,11 @@ export function splitText(text: string, limit = 900): string[] {
 
 /** Page-scoped async workers; userscript transport and DOM rendering stay on the main thread. */
 export class TranslationWorkerController extends ScrollIdleQueue {
-  readonly tasks = new TranslationTaskManager({ maxConcurrent: 6, maxPrefetchConcurrent: 2 });
+  readonly tasks: TranslationTaskManager;
   readonly batcher: AiBatcher;
-  constructor(ai: AiProfile) {
+  constructor(ai: AiProfile, quota = new TranslationQuotaGate()) {
     super();
+    this.tasks = new TranslationTaskManager({ maxConcurrent: 6, maxPrefetchConcurrent: 2, quota });
     this.batcher = new AiBatcher(ai, this.tasks);
   }
   preprocess(text: string, ai: boolean): string[] { return splitText(text, ai ? 6000 : 900); }

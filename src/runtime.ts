@@ -2,7 +2,7 @@ import { redditContext } from './reddit-context';
 import { xParagraphs } from './x-paragraphs';
 import { FeedDeduplicator } from './feed-deduplicator';
 import { TabTitle } from './tab-title';
-import { contentIdentity, discover, feedTitleLink, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot } from './reddit';
+import { closestContent, contentIdentity, discover, feedTitleLink, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot } from './reddit';
 import { OriginalVisibility } from './original-visibility';
 import { isXSite, loadTranslationOnly, type Kind, type Settings, type TranslationTheme } from './settings';
 import { TranslationService } from './translation/service';
@@ -10,6 +10,7 @@ import { renderTranslationText, TranslationSectionsRenderer, translationBlockNee
 import { TRANSLATION_PROMPT_VERSION } from './translation/translation-prompt';
 import { isOwnedMutation } from './dom-mutations';
 interface Entry {
+  titleRetry?: HTMLButtonElement;
   element: HTMLElement; kind: Kind; feedTitle: boolean; box: HTMLElement | null; controller: AbortController | null;
   near: boolean; visible: boolean; state: 'idle' | 'loading' | 'done' | 'error';
   signature: string; sourceSignature: string | null; identity: string; owner: string; completed: Map<number, string>; inlineBoxes: HTMLDivElement[]; originals: OriginalVisibility;
@@ -28,6 +29,7 @@ function isInactiveXBackground(element: HTMLElement): boolean {
 export class RedditRuntime {
   private entries = new Map<HTMLElement, Entry>();
   private detached = new Map<Entry, number>();
+  private cacheGeneration = 0;
   private completedParagraphs = new Map<string, string>();
   private nearObserver: IntersectionObserver;
   private visibleObserver: IntersectionObserver;
@@ -40,6 +42,12 @@ export class RedditRuntime {
   private translationOnly: boolean;
   private tabTitle = new TabTitle();
   private feed = new FeedDeduplicator();
+  private feedDirty = true;
+  private translationOwners = new WeakMap<Node, Entry>();
+  clearParagraphCache(): void {
+    this.completedParagraphs.clear();
+    this.cacheGeneration = this.service.cache.syncGeneration();
+  }
   setTranslationTheme(theme: TranslationTheme): void {
     this.settings.translationTheme = theme;
     for (const entry of this.entries.values()) for (const box of [entry.box, ...entry.inlineBoxes]) if (box) box.dataset.translationTheme = theme;
@@ -66,7 +74,7 @@ export class RedditRuntime {
     });
     this.mutations = new MutationObserver(records => this.onMutations(records));
     this.mutations.observe(document.body, { childList: true, subtree: true, characterData: true,
-      attributes: true, attributeFilter: ['hidden', 'collapsed', 'aria-hidden', 'aria-expanded', 'open', 'class', 'style', 'slot', 'id', 'thingid', 'post-id', 'lang', 'data-testid'] });
+      attributes: true, attributeFilter: ['hidden', 'collapsed', 'aria-hidden', 'aria-expanded', 'open', 'class', 'style', 'slot', 'id', 'thingid', 'post-id', 'data-post-id', 'data-fullname', 'permalink', 'content-href', 'href', 'lang', 'data-testid'] });
     document.addEventListener('visibilitychange', this.onVisibility);
     document.addEventListener('click', this.onCommentExpansion, true);
     document.addEventListener('toggle', this.onCommentExpansion, true);
@@ -77,7 +85,17 @@ export class RedditRuntime {
     let relevant = location.href !== this.route;
     for (const record of records) {
       const target = record.target instanceof Element ? record.target : record.target.parentElement;
-      if (!target || isOwnedMutation(record)) continue;
+      if (!target) continue;
+      // The host can remove just our translations while keeping the original text.
+      for (const node of record.removedNodes) {
+        const entry = this.translationOwners.get(node);
+        if (entry && !node.isConnected && this.entries.get(entry.element) === entry
+          && (entry.box === node || entry.inlineBoxes.some(part => part === node))) {
+          this.roots.add(entry.element); relevant = true;
+        }
+      }
+      if (isOwnedMutation(record)) continue;
+      if (!this.feedDirty && !isXSite()) this.feedDirty = this.feed.affectsFeed(record);
       if (record.type === 'childList') {
         for (const node of record.addedNodes) if (node instanceof Element && !node.matches(OWNED)) this.roots.add(node);
       }
@@ -89,7 +107,14 @@ export class RedditRuntime {
       if (owner) {
         if (record.type !== 'attributes' || !['class', 'style', 'collapsed', 'open', 'aria-expanded'].includes(record.attributeName ?? '')) owner.sourceSignature = null;
         this.roots.add(owner.element);
-      } else if (record.type !== 'childList') this.roots.add(target);
+      } else if (record.type === 'characterData' || record.type === 'childList' && record.addedNodes.length) {
+        const container = closestContent(target);
+        if (container) this.roots.add(container);
+      } else if (record.type === 'attributes') this.roots.add(target);
+      if (record.attributeName === 'href') {
+        const container = target.closest('article[data-testid="tweet"],shreddit-post,.thing.link,[data-testid="post-container"]');
+        if (container) this.roots.add(container);
+      }
     }
     if (relevant) this.schedule();
   }
@@ -138,12 +163,12 @@ export class RedditRuntime {
   }
   private remove(entry: Entry): void {
     this.detached.delete(entry);
-    this.cancel(entry); entry.originals.restore(); for (const item of entry.inlineBoxes) item.remove(); entry.box?.remove(); this.nearObserver.unobserve(entry.element);
+    this.cancel(entry); entry.titleRetry?.remove(); entry.originals.restore(); for (const item of entry.inlineBoxes) item.remove(); entry.box?.remove(); this.nearObserver.unobserve(entry.element);
     this.visibleObserver.unobserve(entry.element); this.service.release(entry.owner); this.entries.delete(entry.element);
   }
   private reconcile(): void {
     if (this.destroyed) return;
-    this.feed.reconcile();
+    if (this.feedDirty || this.route !== location.href) { this.feed.reconcile(); this.feedDirty = false; }
     if (this.route !== location.href) {
       if (this.onProfileNavigation?.()) return;
       this.tabTitle.reset();
@@ -178,8 +203,10 @@ export class RedditRuntime {
         const feedTitle = kind === 'title' && isRedditFeedTitle(candidate.element);
         if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
         const known = this.entries.get(candidate.element);
+        const missingBox = known && known.state !== 'idle'
+          && (!known.box?.isConnected || known.inlineBoxes.some(part => !part.isConnected));
         if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element)
-          && !/^zh(?:-|$)/i.test(candidate.element.lang) && (known.state !== 'done' || known.box?.isConnected)) {
+          && !/^zh(?:-|$)/i.test(candidate.element.lang) && !missingBox) {
           if (known.state !== 'done') { if (isReadable(known.element)) this.start(known); else this.cancel(known); }
           continue;
         }
@@ -189,7 +216,9 @@ export class RedditRuntime {
         const identity = contentIdentity(element);
         const existing = this.entries.get(element);
         if (/^zh(?:-|$)/i.test(element.lang)) { if (existing) this.remove(existing); continue; }
-        if (existing && (existing.signature !== signature || existing.identity !== identity || !existing.box?.isConnected && existing.state === 'done')) this.remove(existing);
+        const restored = missingBox && existing?.signature === signature && existing.identity === identity
+          ? existing.completed : undefined;
+        if (existing && (existing.signature !== signature || existing.identity !== identity || missingBox)) this.remove(existing);
         if (this.entries.has(element)) {
           const current = this.entries.get(element);
           if (current) {
@@ -208,7 +237,7 @@ export class RedditRuntime {
         const visibleNow = !document.hidden && rect.width > 0 && rect.height > 0
           && rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
         const entry: Entry = { element, kind, feedTitle, box: null, controller: null, near: sameContent ? existing.near : false, visible: sameContent ? existing.visible : false,
-          state: 'idle', completed: new Map(), inlineBoxes: [], originals: new OriginalVisibility(), signature, sourceSignature: signature, identity, owner: sameContent ? existing.owner : String(++this.sequence) };
+          state: 'idle', completed: restored ?? new Map(), inlineBoxes: [], originals: new OriginalVisibility(), signature, sourceSignature: signature, identity, owner: sameContent ? existing.owner : String(++this.sequence) };
         if (visibleNow) { entry.visible = true; entry.near = true; }
         this.entries.set(element, entry); this.nearObserver.observe(element); this.visibleObserver.observe(element);
         if (entry.near || entry.visible) this.start(entry);
@@ -252,35 +281,47 @@ export class RedditRuntime {
     // Reuse completed paragraphs across feed/detail navigation, even after a reload.
     // Expanded context is excluded; source text, protected content and provider remain scoped.
     const ai = this.settings.provider === 'ai' ? this.settings.ai : undefined;
+    const generation = this.service.cache.syncGeneration();
+    if (generation !== this.cacheGeneration) this.clearParagraphCache();
+    const scope = JSON.stringify([
+      this.settings.provider,
+      ai ? [ai.baseUrl.replace(/\/+$/, ''), ai.model, ai.prompt, TRANSLATION_PROMPT_VERSION, ai.protocol] : null,
+      entry.identity || `node:${entry.owner}`, entry.kind,
+    ]);
+    const cachePrefix = `paragraph:v2:${scope.slice(0, -1)},`;
     const paragraphKeys = plans.map(plan => {
       let node: Node | undefined = snapshot;
       for (const index of plan.path) node = node?.childNodes[index];
       const protectedNodes = node instanceof Element ? translationTextPlan(node).protectedNodes.map(item => item instanceof Element ? item.outerHTML : item.textContent) : [];
-      return `paragraph:v2:${JSON.stringify([this.settings.provider, ai ? [ai.baseUrl.replace(/\/+$/, ''), ai.model, ai.prompt, TRANSLATION_PROMPT_VERSION, ai.protocol] : null, entry.identity || `node:${entry.owner}`, entry.kind, plan.text, protectedNodes, this.settings.profileId, this.settings.profileRevision])}`;
+      return cachePrefix + JSON.stringify([plan.text, protectedNodes, this.settings.profileId, this.settings.profileRevision]).slice(1);
     });
     const postContext = plans.map(item => item.text).join('\n\n').slice(0, 24000);
     const previews = new Map<number, string>();
-    const previous = entry.identity ? new Map([...this.service.cache.matching('paragraph:v2:'), ...this.completedParagraphs]) : new Map<string, string>();
-    plans.forEach(plan => {
-      const key = paragraphKeys[plan.index] ?? '';
-      const cached = this.completedParagraphs.get(key) ?? (entry.identity ? this.service.cache.get(key) : undefined);
-      if (cached !== undefined) { entry.completed.set(plan.index, cached); return; }
-      let longest = 0;
-      for (const [oldKey, value] of previous) {
-        if (!oldKey.startsWith('paragraph:v2:')) continue;
+    const previewCandidates = (): [string, string][] => {
+      const candidates: [string, string][] = [];
+      for (const [key, value] of this.service.cache.matching(cachePrefix)) {
         try {
-          const parsed: unknown = JSON.parse(oldKey.slice('paragraph:v2:'.length));
+          const parsed: unknown = JSON.parse(key.slice('paragraph:v2:'.length));
           if (!Array.isArray(parsed)) continue;
           const parts: unknown[] = parsed;
-          const source = parts[4];
-          if (typeof source !== 'string' || !Array.isArray(parts[5]) || parts[5].length) continue;
-          const prefix = source.replace(/(?:\.{3}|…)\s*$/, '').trimEnd();
-          if (!prefix || prefix.length <= longest || plan.text.length <= prefix.length || !plan.text.startsWith(prefix)) continue;
-          parts[4] = plan.text;
-          if (`paragraph:v2:${JSON.stringify(parts)}` !== key) continue;
-          longest = prefix.length; previews.set(plan.index, value);
+          if (typeof parts[4] !== 'string' || !Array.isArray(parts[5]) || parts[5].length
+            || parts[6] !== (this.settings.profileId ?? null) || parts[7] !== (this.settings.profileRevision ?? null)) continue;
+          const prefix = parts[4].replace(/(?:\.{3}|…)\s*$/, '').trimEnd();
+          if (prefix) candidates.push([prefix, value]);
         } catch { /* Ignore malformed optional cache entries. */ }
       }
+      return candidates.sort(([a], [b]) => b.length - a.length);
+    };
+    let previous: [string, string][] | undefined;
+    plans.forEach(plan => {
+      if (entry.completed.has(plan.index)) return;
+      const key = paragraphKeys[plan.index] ?? '';
+      const cached = entry.identity ? this.service.cache.get(key) : this.completedParagraphs.get(key);
+      if (cached !== undefined) { entry.completed.set(plan.index, cached); return; }
+      if (!entry.identity || /⟦\d+⟧/.test(plan.text)) return;
+      previous ??= previewCandidates();
+      const match = previous.find(([prefix]) => plan.text.length > prefix.length && plan.text.startsWith(prefix));
+      if (match) previews.set(plan.index, match[1]);
     });
     const thread = redditContext(entry.element, entry.kind);
     const translations = new Map([...previews, ...entry.completed]);
@@ -316,7 +357,7 @@ export class RedditRuntime {
     if (slot !== null) box.setAttribute('slot', slot);
     if (!anchor && entry.element.matches('li,td,th')) entry.element.append(box);
     else insertionAnchor.after(box);
-    entry.box?.remove(); entry.box = box;
+    entry.box?.remove(); entry.box = box; this.translationOwners.set(box, entry);
     for (const item of entry.inlineBoxes) item.remove(); entry.inlineBoxes = [];
     const placements = plans.map(plan => {
       let node: Node | undefined = snapshot;
@@ -343,7 +384,7 @@ export class RedditRuntime {
           insertion.insertNode(part);
         }
         else if (placement.anchor?.matches('li,td,th')) placement.anchor.append(part); else placement.anchor?.after(part);
-        entry.inlineBoxes.push(part);
+        entry.inlineBoxes.push(part); this.translationOwners.set(part, entry);
       }
       for (const separator of x?.separators ?? []) entry.originals.hideRange(separator);
     }
@@ -394,7 +435,19 @@ export class RedditRuntime {
         reason.textContent = [...new Set(failureReasons.values())].join('；'); box.append(reason);
       }
       if (entry.kind === 'title' && pending.size === 0 && failed.size === 0) this.tabTitle.update(snapshot.textContent ?? '', box.textContent ?? '');
-      if (failed.size) { const retry = document.createElement('button'); retry.dataset.ftOwned = 'translation-status'; retry.type = 'button'; retry.textContent = '翻译失败 · 点击重试'; retry.onclick = () => { for (const index of [...failed]) void run(index, true); }; box.append(retry); }
+      entry.titleRetry?.remove(); delete entry.titleRetry;
+      if (failed.size) {
+        const retry = document.createElement('button'); retry.dataset.ftOwned = 'translation-status';
+        retry.type = 'button'; retry.textContent = '翻译失败 · 点击重试';
+        retry.onclick = event => {
+          event.preventDefault(); event.stopPropagation();
+          for (const index of [...failed]) void run(index, true);
+        };
+        if (box instanceof HTMLAnchorElement) {
+          if (slot !== null) retry.setAttribute('slot', slot);
+          box.after(retry); entry.titleRetry = retry;
+        } else box.append(retry);
+      }
     };
     const priority = entry.visible ? 'visible' : manual ? 'interactive' : 'prefetch';
     const run = async (index: number, retry = false): Promise<void> => {
@@ -415,8 +468,8 @@ export class RedditRuntime {
         previews.delete(index); streaming.delete(index); entry.completed.set(index, value); translations.set(index, value); pending.delete(index);
         const key = paragraphKeys[index];
         if (key) {
-          if (entry.identity) this.service.cache.set(key, value);
-          this.completedParagraphs.delete(key); this.completedParagraphs.set(key, value);
+          if (entry.identity) this.service.cache.set(key, value, generation);
+          else if (generation === this.cacheGeneration) this.completedParagraphs.set(key, value);
           while (this.completedParagraphs.size > 500) { const oldest = this.completedParagraphs.keys().next().value; if (oldest === undefined) break; this.completedParagraphs.delete(oldest); }
         }
         this.service.worker.render(entry.owner, render);
@@ -451,7 +504,7 @@ export class RedditRuntime {
     document.removeEventListener('click', this.onCommentExpansion, true);
     document.removeEventListener('toggle', this.onCommentExpansion, true);
     document.removeEventListener('visibilitychange', this.onVisibility); window.removeEventListener('popstate', this.onRoute);
-    for (const entry of this.entries.values()) { this.cancel(entry); entry.originals.restore(); for (const item of entry.inlineBoxes) item.remove(); entry.box?.remove(); }
+    for (const entry of this.entries.values()) { this.cancel(entry); entry.titleRetry?.remove(); entry.originals.restore(); for (const item of entry.inlineBoxes) item.remove(); entry.box?.remove(); }
     this.entries.clear(); this.detached.clear(); this.completedParagraphs.clear(); this.roots.clear(); this.service.destroy();
   }
 }

@@ -2,6 +2,7 @@ import { mountFontStyles } from './fonts';
 import { loadSettings, saveSettings, loadTranslationOnly, saveTranslationOnly } from './settings';
 import { RedditRuntime } from './runtime';
 import { TranslationCache, TranslationService } from './translation/service';
+import { TranslationQuotaGate } from './translation/translation-task-manager';
 import { mountControls } from './ui';
 import { RedditMediaResize } from './reddit-media-resize';
 import { RedditAds } from './reddit-ads';
@@ -14,10 +15,11 @@ function boot(): void {
   const redditMedia = new RedditMediaResize();
   const redditAds = new RedditAds();
   const cache = new TranslationCache();
+  const quota = new TranslationQuotaGate();
   let runtime: RedditRuntime | undefined;
   const restart = (): void => {
     runtime?.destroy(); runtime = undefined;
-    if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache), () => {
+    if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache, quota), () => {
       const next = loadSettings();
       if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision) return false;
       settings = next;
@@ -36,7 +38,7 @@ function boot(): void {
     settings = next; saveTranslationOnly(next.translationOnly); saveSettings(next);
     fonts.update(next.fonts);
     if (styleOnly && runtime) runtime.setTranslationTheme(next.translationTheme); else restart();
-  }, () => cache.clear(), reloadProfile);
+  }, () => { cache.clear(); runtime?.clearParagraphCache(); }, reloadProfile);
   restart();
   window.addEventListener('pagehide', event => {
     runtime?.destroy(); runtime = undefined; cache.flush();

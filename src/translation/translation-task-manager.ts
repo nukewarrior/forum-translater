@@ -67,7 +67,7 @@ function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void
   });
 }
 
-class TranslationQuotaGate {
+export class TranslationQuotaGate {
   readonly #records = new Map<string, QuotaRecord[]>();
   constructor(
     readonly now: () => number = Date.now,
@@ -102,8 +102,6 @@ class TranslationQuotaGate {
       const next = records.length > 0 ? Math.min(...records.map((record) => record.startedAt + 60_000)) : now + 60_000;
       return Math.max(50, next - now + 1);
   }
-
-  clear(): void { this.#records.clear(); }
 }
 
 /**
@@ -141,6 +139,7 @@ export class TranslationTaskManager {
   constructor(options: {
     readonly maxConcurrent?: number;
     readonly maxPrefetchConcurrent?: number;
+    readonly quota?: TranslationQuotaGate;
     readonly now?: () => number;
     readonly delay?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   } = {}) {
@@ -151,7 +150,7 @@ export class TranslationTaskManager {
     this.#maxPrefetchConcurrent = this.#maxConcurrent === 1
       ? 1
       : Math.max(1, Math.min(options.maxPrefetchConcurrent ?? TRANSLATION_MAX_PREFETCH_CONCURRENT, this.#maxConcurrent - 1));
-    this.#quota = new TranslationQuotaGate(options.now, options.delay);
+    this.#quota = options.quota ?? new TranslationQuotaGate(options.now, options.delay);
   }
 
   request<T>(options: TranslationTaskOptions, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -227,7 +226,6 @@ export class TranslationTaskManager {
     if (this.#destroyed) return;
     this.#destroyed = true;
     this.#wake?.abort(); this.#wake = undefined;
-    this.#quota.clear();
     for (const entry of [...this.#entries.values()]) this.#cancelEntry(entry, new Error("翻译任务管理器已销毁"));
   }
 

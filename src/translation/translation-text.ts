@@ -111,6 +111,10 @@ function wrapRootInlineRuns(root: Element): void {
 
 export function translationSectionPlans(node: Element): readonly TranslationSectionPlan[] {
   wrapRootInlineRuns(node);
+  // Preserve direct text alongside nested lists and paragraphs without translating descendants twice.
+  for (const container of node.querySelectorAll("li,blockquote,td,th,div,section,article")) {
+    if (container.querySelector(SECTION_SELECTOR)) wrapRootInlineRuns(container);
+  }
   const candidates = [...node.querySelectorAll(SECTION_SELECTOR)]
     .filter((element) => !element.querySelector(SECTION_SELECTOR));
   const targets = candidates.length > 0 ? candidates : [node];

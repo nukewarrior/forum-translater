@@ -28,3 +28,10 @@ it('summarizes first content separately from total time without counting missing
     expect(readTranslationMetrics().summary['no-content-summary']).not.toHaveProperty('firstContentP50Ms');
   } finally { vi.useRealTimers(); }
 });
+
+it('records Chat Completions usage including cached prompt tokens', () => {
+  const metric = measureRequest('chat-usage');
+  metric.usage({ prompt_tokens: 9, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 3 } });
+  metric.finish(true);
+  expect(readTranslationMetrics().samples.at(-1)).toMatchObject({ inputTokens: 9, outputTokens: 4, cachedTokens: 3 });
+});

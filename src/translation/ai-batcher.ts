@@ -1,6 +1,6 @@
 import { retryableTranslationError, withTranslationRetry } from './retry';
 import { normalizeAiBaseUrl, type AiProfile } from '../settings';
-import { aiEntries, translateAiBatch, type AiSection } from './ai';
+import { aiEntries, InvalidSectionsError, translateAiBatch, type AiSection } from './ai';
 import { TranslationTaskManager, type TranslationTaskPriority } from './translation-task-manager';
 interface Job extends AiSection {
   key: string; signal: AbortSignal; priority: TranslationTaskPriority;
@@ -97,12 +97,20 @@ export class AiBatcher {
         const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal => translateAiBatch(remaining, this.ai, signal, preview));
         this.setForeground(this.foregroundKeys);
         try {
-          const values = await request;
+          const values = await request.catch((error: unknown) => {
+            if (error instanceof InvalidSectionsError && error.translations.some(Boolean)) return error.translations;
+            throw error;
+          });
           // The underlying request has now reached normal EOF with a valid SSE
           // terminal event (or received a complete non-streaming response).
           values.forEach((value, index) => {
             const key = remaining[index]?.key;
             for (const job of jobs) if (job.key === key && !job.cancelled && !job.delivered) {
+              if (!value) {
+                job.delivered = true;
+                job.reject(new Error('AI 译文占位符不匹配或缺少段落，请重试本段'));
+                continue;
+              }
               if (job.lastPreview !== value) job.partial(value);
               job.delivered = true; job.resolve(value);
             }

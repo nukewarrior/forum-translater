@@ -47,6 +47,14 @@ export function feedTitleLink(element: HTMLElement): HTMLAnchorElement | null {
     return link;
   } catch { return null; }
 }
+/** A text node can arrive after its empty content container was first scanned. */
+export function closestContent(target: Element): Element | null {
+  for (const [, selector] of RULES) {
+    const content = target.closest(selector);
+    if (content) return content;
+  }
+  return null;
+}
 export interface Candidate { element: HTMLElement; kind: Kind }
 export function discover(root: ParentNode): Candidate[] {
   const found = new Map<HTMLElement, Kind>();

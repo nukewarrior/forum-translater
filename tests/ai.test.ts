@@ -414,3 +414,31 @@ it('reduces repeated request text without losing any shared context', () => {
   expect(payload.post_context.replace('⟪section_0⟫', target)).toBe(post);
   expect(serialized.length).toBeLessThan(JSON.stringify({ post_context: post, sections: payload.sections }).length - 1000);
 });
+
+it.each([false, true])('keeps valid sections only after normal batch completion (streaming %s)', async streaming => {
+  vi.useFakeTimers();
+  let options: GmRequestOptions | undefined;
+  const request = vi.fn((value: GmRequestOptions) => { options = value; return { abort: vi.fn() }; });
+  vi.stubGlobal('GM_xmlhttpRequest', request);
+  const tasks = new TranslationTaskManager();
+  const batcher = new AiBatcher(ai, tasks);
+  const signal = new AbortController().signal;
+  const results = Promise.allSettled([
+    batcher.request('first', { text: 'First' }, 'visible', signal, vi.fn()),
+    batcher.request('second', { text: 'Second ⟦0⟧' }, 'visible', signal, vi.fn()),
+  ]);
+  await vi.advanceTimersByTimeAsync(25);
+  const text = '{"section_0":"第一段","section_1":"缺少标记"}';
+  const responseText = streaming
+    ? event({ type: 'response.output_text.delta', delta: text }) + event({ type: 'response.completed' })
+    : JSON.stringify({ output: [{ type: 'message', content: [{ type: 'output_text', text }] }] });
+  if (streaming) options?.onprogress?.({ status: 200, responseText });
+  options?.onload?.({ status: 200, responseText });
+  await vi.advanceTimersByTimeAsync(3500);
+  expect(await results).toMatchObject([
+    { status: 'fulfilled', value: '第一段' },
+    { status: 'rejected', reason: { message: expect.stringContaining('占位符') } },
+  ]);
+  expect(request).toHaveBeenCalledOnce();
+  batcher.destroy(); tasks.destroy();
+});
