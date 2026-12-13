@@ -1,5 +1,6 @@
 import { OWNED } from './reddit';
 const POST = 'shreddit-post,.thing.link,[data-testid="post-container"]';
+const IDENTITY_ATTRIBUTES = new Set(['post-id', 'id', 'data-fullname', 'permalink', 'content-href']);
 const MARKER = 'data-ft-duplicate';
 export class FeedDeduplicator {
   private hidden = new Set<HTMLElement>();
@@ -7,7 +8,8 @@ export class FeedDeduplicator {
     if (record.type === 'attributes' && record.target instanceof Element) {
       if (record.attributeName === 'href') return !!record.target.closest(POST);
       if (record.attributeName === 'class') return record.target.matches('.thing,.link,[data-ft-duplicate]');
-      return record.target.matches(POST) || record.attributeName === 'data-testid';
+      if (record.attributeName === 'data-testid') return true;
+      return IDENTITY_ATTRIBUTES.has(record.attributeName ?? '') && record.target.matches(POST);
     }
     if (record.type !== 'childList') return false;
     const selector = POST + ',a[href*="/comments/"],main';
