@@ -184,9 +184,9 @@ export class RedditRuntime {
     }
     for (const entry of this.entries.values()) {
       if (entry.element.isConnected) { this.detached.delete(entry); continue; }
-      // A completed feed subtree can be detached and reattached by X's router.
-      // Keep its actual nodes briefly; cap retention to avoid collecting virtualized history.
-      if (isXSite() && entry.state === 'done') {
+      // X can reattach a whole feed, but its native translation toggle replaces
+      // just the source. Never retain a sibling translation left in the live page.
+      if (isXSite() && entry.state === 'done' && entry.box?.getRootNode() === entry.element.getRootNode()) {
         const since = this.detached.get(entry) ?? Date.now(); this.detached.set(entry, since);
         if (Date.now() - since < 60000) continue;
       }

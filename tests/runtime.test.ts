@@ -884,3 +884,28 @@ it.each(['text-body', 'text-lead'])('tracks originals and native translation tog
   expect(document.querySelector('.ft-translation')).toBeNull();
   expect(translate).toHaveBeenCalledTimes(2);
 });
+
+it.each(['Original post', 'First paragraph\n\nSecond paragraph'])('cleans up X translations when only the source is replaced: %s', async source => {
+  vi.stubGlobal('location', new URL('https://x.com/example/status/123'));
+  document.body.innerHTML = `<div data-navigation-stop><article>
+    <div><svg data-icon="icon-logo-grok"></svg><button>显示翻译</button></div>
+    <div dir="auto" lang="en" class="whitespace-pre-wrap text-body"></div>
+    <a id="post-time" href="/example/status/123">Today</a>
+  </article></div>`;
+  const original = document.querySelector<HTMLElement>('.whitespace-pre-wrap');
+  if (!original) throw new Error('Missing post');
+  original.textContent = source;
+  const translate = vi.spyOn(service, 'section').mockResolvedValue('脚本译文');
+  runtime = new RedditRuntime(service.settings, service);
+  Observer.instances[0]?.emit(original); await settle();
+  expect(document.body.textContent).toContain('脚本译文');
+  const native = document.createElement('div');
+  native.className = original.className; native.dir = 'auto'; native.textContent = 'X 原生译文';
+  original.replaceWith(native); await settle();
+  expect(document.querySelector('.ft-translation')).toBeNull();
+  expect(document.body.textContent).toContain('X 原生译文');
+  native.replaceWith(original); await settle();
+  Observer.instances[0]?.emit(original); await settle();
+  expect(document.body.textContent).toContain('脚本译文');
+  expect(translate).toHaveBeenCalledTimes(source.split('\n\n').length);
+});
