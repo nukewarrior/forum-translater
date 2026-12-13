@@ -2681,7 +2681,7 @@
           this.detached.delete(entry);
           continue;
         }
-        if (isXSite() && entry.state === "done") {
+        if (isXSite() && entry.state === "done" && entry.box?.getRootNode() === entry.element.getRootNode()) {
           const since = this.detached.get(entry) ?? Date.now();
           this.detached.set(entry, since);
           if (Date.now() - since < 6e4) continue;
