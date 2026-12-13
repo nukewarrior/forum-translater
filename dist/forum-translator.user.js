@@ -39,6 +39,12 @@
 (() => {
   // src/reddit.ts
   var OWNED = "[data-ft-owned]";
+  var X_POST = 'article[data-testid="tweet"],[data-navigation-stop] > article';
+  var X_MODERN_TEXT = '[data-navigation-stop] > article div[dir="auto"].whitespace-pre-wrap:is(.text-body,.text-lead)';
+  var X_POST_TEXT = `[data-testid="tweetText"],${X_MODERN_TEXT}`;
+  function isNativeXTranslation(element) {
+    return !element.lang && element.matches(X_MODERN_TEXT) && !!element.previousElementSibling?.querySelector('[data-icon="icon-logo-grok"]') && !!element.previousElementSibling.querySelector("button");
+  }
   var X_ARTICLE = '[data-testid="twitterArticleRichTextView"],[data-testid="longformRichTextComponent"]';
   var X_ARTICLE_BLOCK = '[data-block="true"],p,h1,h2,h3,h4,h5,h6,li,blockquote';
   var RULES = [
@@ -49,7 +55,7 @@
     ["title", '[data-testid="twitterArticleTitle"], [data-testid="twitter-article-title"]'],
     // Observe article blocks separately: a whole-article owner starts every
     // paragraph at once and rebuilds the entire document on each partial result.
-    ["body", `[data-testid="tweetText"], :is(${X_ARTICLE}) :is(${X_ARTICLE_BLOCK}), :is(${X_ARTICLE}):not(:has(:is(${X_ARTICLE_BLOCK})))`],
+    ["body", `${X_POST_TEXT}, :is(${X_ARTICLE}) :is(${X_ARTICLE_BLOCK}), :is(${X_ARTICLE}):not(:has(:is(${X_ARTICLE_BLOCK})))`],
     ["body", 'shreddit-post [slot="text-body"], shreddit-post [id$="-post-rtjson-content"], .thing.link > .entry .usertext-body > .md, [data-testid="post-container"] [data-click-id="text"]'],
     ["body", '[data-testid="search-post-with-content-preview"] [data-testid="sdui-post-unit"] > search-telemetry-tracker > a:not([data-testid])'],
     ["comment", 'shreddit-comment [slot="comment"], .thing.comment > .entry .usertext-body > .md, [data-testid="comment"]']
@@ -165,9 +171,10 @@
     return result;
   }
   function contentIdentity(element) {
-    const tweet = element.closest('article[data-testid="tweet"]');
+    const tweet = element.closest(X_POST);
     if (tweet) {
-      const href = tweet.querySelector("time")?.closest("a")?.getAttribute("href") ?? "";
+      const link = tweet.querySelector("time")?.closest("a") ?? tweet.querySelector('a[id$="-time"][href*="/status/"],a[aria-current="page"][href*="/status/"]');
+      const href = link?.getAttribute("href") ?? "";
       const id = /\/status\/(\d+)(?:[/?#]|$)/.exec(href)?.[1];
       if (id) return `x:status:${id}`;
       if (href) return href;
@@ -483,7 +490,7 @@
   var COMMENT = 'shreddit-comment,.thing.comment,[data-testid="comment"]';
   var original = (element, limit) => element ? (sourceSnapshot(element).textContent ?? "").trim().slice(0, limit) : "";
   function redditContext(element, kind) {
-    if (element.closest('article[data-testid="tweet"]')) return;
+    if (element.closest(X_POST)) return;
     let post = element.closest(POST);
     if (!post && kind === "comment") {
       const id = location.pathname.match(/\/comments\/([a-z0-9]+)/i)?.[1];
@@ -505,7 +512,7 @@
 
   // src/x-paragraphs.ts
   function xParagraphs(root) {
-    if (!root.matches('[data-testid="tweetText"]')) return;
+    if (!root.matches(X_POST_TEXT)) return;
     const segments = [];
     let text = "";
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -2594,7 +2601,7 @@
           if (container) this.roots.add(container);
         } else if (record2.type === "attributes") this.roots.add(target);
         if (record2.attributeName === "href") {
-          const container = target.closest('article[data-testid="tweet"],shreddit-post,.thing.link,[data-testid="post-container"]');
+          const container = target.closest(`${X_POST},shreddit-post,.thing.link,[data-testid="post-container"]`);
           if (container) this.roots.add(container);
         }
       }
@@ -2610,7 +2617,7 @@
       for (const node of event.composedPath()) {
         if (!(node instanceof Element)) continue;
         if (node.closest(OWNED)) return;
-        const owner = node.closest('article[data-testid="tweet"],shreddit-comment,.thing.comment,[data-testid="comment"],details');
+        const owner = node.closest(`${X_POST},shreddit-comment,.thing.comment,[data-testid="comment"],details`);
         if (!owner) continue;
         this.roots.add(owner);
         this.schedule();
@@ -2693,8 +2700,12 @@
           const feedTitle = kind === "title" && isRedditFeedTitle(candidate.element);
           if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
           const known = this.entries.get(candidate.element);
+          if (/^zh(?:-|$)/i.test(candidate.element.lang) || isNativeXTranslation(candidate.element)) {
+            if (known) this.remove(known);
+            continue;
+          }
           const missingBox = known && known.state !== "idle" && (!known.box?.isConnected || known.inlineBoxes.some((part) => !part.isConnected));
-          if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element) && !/^zh(?:-|$)/i.test(candidate.element.lang) && !missingBox) {
+          if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element) && !missingBox) {
             if (known.state !== "done") {
               if (isReadable(known.element)) this.start(known);
               else this.cancel(known);
@@ -2706,10 +2717,6 @@
           const signature = snapshot.innerHTML;
           const identity = contentIdentity(element);
           const existing = this.entries.get(element);
-          if (/^zh(?:-|$)/i.test(element.lang)) {
-            if (existing) this.remove(existing);
-            continue;
-          }
           const restored = missingBox && existing?.signature === signature && existing.identity === identity ? existing.completed : void 0;
           if (existing && (existing.signature !== signature || existing.identity !== identity || missingBox)) this.remove(existing);
           if (this.entries.has(element)) {
