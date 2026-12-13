@@ -86,6 +86,13 @@
       return null;
     }
   }
+  function closestContent(target) {
+    for (const [, selector] of RULES) {
+      const content = target.closest(selector);
+      if (content) return content;
+    }
+    return null;
+  }
   function discover(root) {
     const found = /* @__PURE__ */ new Map();
     for (const [kind, selector] of RULES) {
@@ -552,9 +559,22 @@
   }
 
   // src/feed-deduplicator.ts
+  var POST2 = 'shreddit-post,.thing.link,[data-testid="post-container"]';
+  var IDENTITY_ATTRIBUTES = /* @__PURE__ */ new Set(["post-id", "id", "data-fullname", "permalink", "content-href"]);
   var MARKER = "data-ft-duplicate";
   var FeedDeduplicator = class {
     hidden = /* @__PURE__ */ new Set();
+    affectsFeed(record2) {
+      if (record2.type === "attributes" && record2.target instanceof Element) {
+        if (record2.attributeName === "href") return !!record2.target.closest(POST2);
+        if (record2.attributeName === "class") return record2.target.matches(".thing,.link,[data-ft-duplicate]");
+        if (record2.attributeName === "data-testid") return true;
+        return IDENTITY_ATTRIBUTES.has(record2.attributeName ?? "") && record2.target.matches(POST2);
+      }
+      if (record2.type !== "childList") return false;
+      const selector = POST2 + ',a[href*="/comments/"],main';
+      return [...record2.addedNodes, ...record2.removedNodes].some((node) => node instanceof Element && (node.matches(selector) || !!node.querySelector(selector)));
+    }
     reconcile() {
       if (!/(^|\.)reddit\.com$/.test(location.hostname) || /\/comments\//.test(location.pathname)) {
         this.reset();
@@ -562,7 +582,7 @@
       }
       const seen = /* @__PURE__ */ new Set();
       const duplicates = /* @__PURE__ */ new Set();
-      for (const post of (document.querySelector("main") ?? document.body).querySelectorAll('shreddit-post,.thing.link,[data-testid="post-container"]')) {
+      for (const post of (document.querySelector("main") ?? document.body).querySelectorAll(POST2)) {
         if (post.closest(OWNED)) continue;
         const id = [post.getAttribute("post-id"), post.getAttribute("id"), post.getAttribute("data-fullname")].find((value) => /^t3_[a-z0-9]+$/i.test(value ?? ""));
         const permalink = post.getAttribute("permalink") ?? post.getAttribute("content-href") ?? post.querySelector('a[href*="/comments/"]')?.getAttribute("href") ?? "";
@@ -777,9 +797,11 @@
       usage: (value) => {
         if (!value || typeof value !== "object") return;
         const usage = value;
-        if (number(usage.input_tokens)) sample.inputTokens = usage.input_tokens;
-        if (number(usage.output_tokens)) sample.outputTokens = usage.output_tokens;
-        const details = usage.input_tokens_details;
+        const input = usage.input_tokens ?? usage.prompt_tokens;
+        const output = usage.output_tokens ?? usage.completion_tokens;
+        if (number(input)) sample.inputTokens = input;
+        if (number(output)) sample.outputTokens = output;
+        const details = usage.input_tokens_details ?? usage.prompt_tokens_details;
         if (details && typeof details === "object") {
           const record2 = details;
           if (number(record2.cached_tokens)) sample.cachedTokens = record2.cached_tokens;
@@ -797,6 +819,278 @@
       }
     };
   }
+
+  // src/translation/translation-task-manager.ts
+  var TRANSLATION_MAX_CONCURRENT = 6;
+  var TRANSLATION_MAX_PREFETCH_CONCURRENT = TRANSLATION_MAX_CONCURRENT - 1;
+  var PRIORITY_ORDER = {
+    "visible-batch": -1,
+    interactive: 0,
+    visible: 1,
+    prefetch: 2
+  };
+  function errorReason(reason, message = "翻译任务失败") {
+    return reason instanceof Error ? reason : new Error(message);
+  }
+  function abortReason(signal) {
+    return signal.reason instanceof Error ? signal.reason : new DOMException("翻译任务已取消", "AbortError");
+  }
+  function abortableDelay(milliseconds, signal) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      }, milliseconds);
+      const abort = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        reject(abortReason(signal));
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+  }
+  var TranslationQuotaGate = class {
+    constructor(now = Date.now, delay = abortableDelay) {
+      this.now = now;
+      this.delay = delay;
+    }
+    #records = /* @__PURE__ */ new Map();
+    tryAcquire(serviceKey, quota, estimatedTokens, priority) {
+      const rpm = Math.max(0, Math.floor(quota?.requestsPerMinute ?? 0));
+      const tpm = Math.max(0, Math.floor(quota?.tokensPerMinute ?? 0));
+      if (rpm === 0 && tpm === 0) return 0;
+      const now = this.now();
+      const records = (this.#records.get(serviceKey) ?? []).filter((record2) => now - record2.startedAt < 6e4);
+      this.#records.set(serviceKey, records);
+      const requestLimit = rpm === 0 ? Number.POSITIVE_INFINITY : priority === "prefetch" ? Math.max(1, Math.floor(rpm * 0.5)) : rpm;
+      const tokenLimit = tpm === 0 ? Number.POSITIVE_INFINITY : priority === "prefetch" ? Math.max(1, Math.floor(tpm * 0.5)) : tpm;
+      const tokenCost = Math.max(1, Math.min(estimatedTokens, tokenLimit));
+      const usedTokens = records.reduce((sum, record2) => sum + record2.tokens, 0);
+      if (records.length < requestLimit && usedTokens + tokenCost <= tokenLimit) {
+        records.push({ startedAt: now, tokens: tokenCost });
+        return 0;
+      }
+      const next = records.length > 0 ? Math.min(...records.map((record2) => record2.startedAt + 6e4)) : now + 6e4;
+      return Math.max(50, next - now + 1);
+    }
+  };
+  var TranslationTaskManager = class {
+    #maxConcurrent;
+    #maxPrefetchConcurrent;
+    #quota;
+    #queue = [];
+    #entries = /* @__PURE__ */ new Map();
+    #activeCount = 0;
+    #activePrefetchCount = 0;
+    #sequence = 0;
+    #destroyed = false;
+    #wake;
+    #preparing = 0;
+    /** Reserve launch order while visible text is hashed/batched, never while awaiting AI. */
+    holdPrefetch(signal) {
+      this.#preparing++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.#preparing--;
+        signal?.removeEventListener("abort", release);
+        queueMicrotask(() => this.#drain());
+      };
+      signal?.addEventListener("abort", release, { once: true });
+      if (signal?.aborted) release();
+      return release;
+    }
+    constructor(options = {}) {
+      this.#maxConcurrent = options.maxConcurrent ?? TRANSLATION_MAX_CONCURRENT;
+      if (!Number.isSafeInteger(this.#maxConcurrent) || this.#maxConcurrent < 1) {
+        throw new RangeError("maxConcurrent must be a positive integer");
+      }
+      this.#maxPrefetchConcurrent = this.#maxConcurrent === 1 ? 1 : Math.max(1, Math.min(options.maxPrefetchConcurrent ?? TRANSLATION_MAX_PREFETCH_CONCURRENT, this.#maxConcurrent - 1));
+      this.#quota = options.quota ?? new TranslationQuotaGate(options.now, options.delay);
+    }
+    request(options, operation) {
+      if (this.#destroyed) return Promise.reject(new Error("翻译任务管理器已销毁"));
+      const key = options.key.trim();
+      if (!key || !options.serviceKey.trim()) return Promise.reject(new Error("翻译任务 key/serviceKey 不能为空"));
+      if (options.signal.aborted) return Promise.reject(abortReason(options.signal));
+      const existing = this.#entries.get(key);
+      if (existing && !existing.settled && !existing.controller.signal.aborted) {
+        this.#promoteEntry(existing, options.priority);
+        return this.#subscribe(existing, options.signal);
+      }
+      let resolve;
+      let reject;
+      const promise = new Promise((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      const entry = {
+        key,
+        serviceKey: options.serviceKey.trim(),
+        quota: options.quota,
+        estimatedTokens: Math.max(1, options.estimatedTokens ?? 1),
+        priority: options.priority,
+        sequence: this.#sequence,
+        queued: measureRequest("queue", { priority: options.priority, category: "translation" }),
+        controller: new AbortController(),
+        operation,
+        promise,
+        resolve,
+        reject,
+        subscribers: 0,
+        started: false,
+        settled: false,
+        countedAsPrefetch: false
+      };
+      this.#sequence += 1;
+      this.#entries.set(key, entry);
+      this.#queue.push(entry);
+      this.#sortQueue();
+      queueMicrotask(() => this.#drain());
+      return this.#subscribe(entry, options.signal);
+    }
+    promote(key, priority = "visible") {
+      const entry = this.#entries.get(key);
+      if (!entry || entry.settled || entry.controller.signal.aborted) return false;
+      this.#promoteEntry(entry, priority);
+      return true;
+    }
+    snapshot() {
+      return Object.freeze({ active: this.#activeCount, queued: this.#queue.length });
+    }
+    foregroundKeys = /* @__PURE__ */ new Set();
+    setForeground(keys) {
+      this.foregroundKeys = new Set(keys);
+      this.#sortQueue();
+    }
+    deprioritize(key) {
+      const entry = this.#entries.get(key);
+      if (!entry || entry.started || entry.settled) return;
+      entry.priority = "prefetch";
+      this.#sortQueue();
+      queueMicrotask(() => this.#drain());
+    }
+    status(key) {
+      const entry = this.#entries.get(key);
+      if (!entry || entry.settled) return;
+      return entry.started ? "等待接口响应" : "排队中（并发或额度限制）";
+    }
+    destroy() {
+      if (this.#destroyed) return;
+      this.#destroyed = true;
+      this.#wake?.abort();
+      this.#wake = void 0;
+      for (const entry of [...this.#entries.values()]) this.#cancelEntry(entry, new Error("翻译任务管理器已销毁"));
+    }
+    #promoteEntry(entry, priority) {
+      if (PRIORITY_ORDER[priority] >= PRIORITY_ORDER[entry.priority]) return;
+      if (entry.countedAsPrefetch) {
+        entry.countedAsPrefetch = false;
+        this.#activePrefetchCount = Math.max(0, this.#activePrefetchCount - 1);
+      }
+      entry.priority = priority;
+      this.#sortQueue();
+      queueMicrotask(() => this.#drain());
+    }
+    #subscribe(entry, signal) {
+      entry.subscribers += 1;
+      return new Promise((resolve, reject) => {
+        let active = true;
+        const finish = (callback) => {
+          if (!active) return;
+          active = false;
+          signal.removeEventListener("abort", onAbort);
+          entry.subscribers = Math.max(0, entry.subscribers - 1);
+          callback();
+        };
+        const onAbort = () => {
+          const reason = abortReason(signal);
+          finish(() => reject(reason));
+          if (entry.subscribers === 0 && !entry.settled) this.#cancelEntry(entry, reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.promise.then(
+          (value) => finish(() => resolve(value)),
+          (error) => finish(() => reject(errorReason(error)))
+        );
+      });
+    }
+    #cancelEntry(entry, reason) {
+      if (entry.settled) return;
+      if (entry.started) {
+        if (this.#entries.get(entry.key) === entry) this.#entries.delete(entry.key);
+        entry.controller.abort(reason);
+        return;
+      }
+      const index = this.#queue.indexOf(entry);
+      if (index >= 0) this.#queue.splice(index, 1);
+      this.#settle(entry, false, reason);
+      queueMicrotask(() => this.#drain());
+    }
+    #sortQueue() {
+      this.#queue.sort((left, right) => Number(this.foregroundKeys.has(right.key)) - Number(this.foregroundKeys.has(left.key)) || PRIORITY_ORDER[left.priority] - PRIORITY_ORDER[right.priority] || left.sequence - right.sequence);
+    }
+    #drain() {
+      this.#wake?.abort();
+      this.#wake = void 0;
+      while (!this.#destroyed && this.#activeCount < this.#maxConcurrent) {
+        this.#sortQueue();
+        let wait = Infinity;
+        const nextIndex = this.#queue.findIndex((entry2) => {
+          if (entry2.priority === "prefetch" && (this.#preparing > 0 || this.#activePrefetchCount >= this.#maxPrefetchConcurrent)) return false;
+          const delay = this.#quota.tryAcquire(entry2.serviceKey, entry2.quota, entry2.estimatedTokens, entry2.priority);
+          if (!delay) return true;
+          wait = Math.min(wait, delay);
+          return false;
+        });
+        if (nextIndex < 0) {
+          if (Number.isFinite(wait)) {
+            const wake = new AbortController();
+            this.#wake = wake;
+            void this.#quota.delay(wait, wake.signal).then(() => {
+              if (!wake.signal.aborted) this.#drain();
+            }, () => void 0);
+          }
+          break;
+        }
+        const entry = this.#queue.splice(nextIndex, 1)[0];
+        if (!entry || entry.settled) continue;
+        entry.started = true;
+        entry.queued.finish(true);
+        entry.countedAsPrefetch = entry.priority === "prefetch";
+        this.#activeCount += 1;
+        if (entry.countedAsPrefetch) this.#activePrefetchCount += 1;
+        void this.#execute(entry);
+      }
+    }
+    async #execute(entry) {
+      const aborted = new Promise((_resolve, reject) => {
+        entry.controller.signal.addEventListener("abort", () => reject(abortReason(entry.controller.signal)), { once: true });
+      });
+      try {
+        const operation = entry.operation(entry.controller.signal);
+        const value = await Promise.race([operation, aborted]);
+        this.#settle(entry, true, value);
+      } catch (error) {
+        this.#settle(entry, false, error);
+      } finally {
+        this.#activeCount = Math.max(0, this.#activeCount - 1);
+        if (entry.countedAsPrefetch) this.#activePrefetchCount = Math.max(0, this.#activePrefetchCount - 1);
+        entry.countedAsPrefetch = false;
+        this.#drain();
+      }
+    }
+    #settle(entry, success, value) {
+      if (entry.settled) return;
+      entry.settled = true;
+      if (!entry.started) entry.queued.finish(false);
+      if (this.#entries.get(entry.key) === entry) this.#entries.delete(entry.key);
+      if (success) entry.resolve(value);
+      else entry.reject(errorReason(value));
+    }
+  };
 
   // src/translation/translation-text.ts
   var TRANSLATION_PROTECT_SELECTOR = "a,pre,code,kbd,samp,script,style,textarea,button,input,select,img,svg,video,audio,iframe";
@@ -885,6 +1179,9 @@
   }
   function translationSectionPlans(node) {
     wrapRootInlineRuns(node);
+    for (const container of node.querySelectorAll("li,blockquote,td,th,div,section,article")) {
+      if (container.querySelector(SECTION_SELECTOR)) wrapRootInlineRuns(container);
+    }
     const candidates = [...node.querySelectorAll(SECTION_SELECTOR)].filter((element) => !element.querySelector(SECTION_SELECTOR));
     const targets = candidates.length > 0 ? candidates : [node];
     return Object.freeze(targets.map((target, index) => Object.freeze({
@@ -1267,6 +1564,12 @@
     const thread = sections[0]?.context?.thread;
     return JSON.stringify({ ...thread ? { thread_context: { ...thread.title ? { title: thread.title } : {}, ...thread.body ? { body: thread.body } : {}, ...thread.parents.length ? { parents: thread.parents } : {} } } : {}, post_context: sharedContext(post, entries), sections: entries });
   };
+  var InvalidSectionsError = class extends Error {
+    constructor(translations) {
+      super("AI 译文占位符不匹配或缺少段落，请重试本段");
+      this.translations = translations;
+    }
+  };
   function translateAi(source, ai, signal, onPartial, context) {
     validateAiProfile(ai);
     return translateAiBatch([{ text: source, ...context ? { context } : {} }], ai, signal, (_index, text) => onPartial?.(text)).then((values) => values[0] ?? "");
@@ -1304,8 +1607,8 @@
         publishTranslation(index, value, true);
         return value;
       });
-      if (Object.keys(values).length !== entries.length) throw new Error("AI 译文段落不匹配");
-      if (invalidTranslation) throw new Error("AI 译文占位符不匹配");
+      if (Object.keys(record2).some((key) => !entries.some((entry) => entry.id === key))) throw new Error("AI 译文段落不匹配");
+      if (invalidTranslation) return new InvalidSectionsError(translations);
       return translations;
     };
     return new Promise((resolve, reject) => {
@@ -1313,6 +1616,15 @@
       let settled = false;
       let handle;
       const metric = measureRequest("translation", { sections: sections.length, model: ai.model, effort: ai.reasoningEffort ?? "low", fast: ai.fastMode === true });
+      const completeBatch = (values) => {
+        if (values instanceof InvalidSectionsError) {
+          reject(values);
+          return;
+        }
+        metric.content();
+        metric.finish(true);
+        resolve(values);
+      };
       markContent = () => metric.content();
       const stream = ai.protocol === "chat-completions" ? new ChatCompletionStreamDecoder(() => metric.milestone("first-output-delta"), (usage) => metric.usage(usage)) : new ResponseStreamDecoder(() => metric.milestone("first-output-delta"), (usage) => metric.usage(usage));
       let terminalTimer;
@@ -1393,8 +1705,7 @@
               clearTimeout(watchdog);
               terminalTimer = setTimeout(() => {
                 if (settled) return;
-                metric.finish(true);
-                finish(() => resolve(values));
+                finish(() => completeBatch(values));
               }, 1500);
             }
             if (entries.some((_entry, index) => !published.get(index)?.complete)) {
@@ -1443,10 +1754,7 @@
               const raw = isStream ? stream.push(responseText, true) : ai.protocol === "chat-completions" ? decodeChatCompletion(responseText) : decodeResponse(responseText);
               if (isStream && !stream.done) throw new Error("AI 响应未完整结束");
               if (!isStream) metric.usage(JSON.parse(responseText).usage);
-              const values = decodeValues(raw);
-              metric.content();
-              metric.finish(true);
-              resolve(values);
+              completeBatch(decodeValues(raw));
             } catch (error) {
               preserveCompletedTranslations(stream.content);
               reject(error instanceof Error && !(error instanceof SyntaxError) ? error : new Error("AI 返回的 JSON 无法解析"));
@@ -1468,282 +1776,6 @@
       if (signal.aborted) abort();
     });
   }
-
-  // src/translation/translation-task-manager.ts
-  var TRANSLATION_MAX_CONCURRENT = 6;
-  var TRANSLATION_MAX_PREFETCH_CONCURRENT = TRANSLATION_MAX_CONCURRENT - 1;
-  var PRIORITY_ORDER = {
-    "visible-batch": -1,
-    interactive: 0,
-    visible: 1,
-    prefetch: 2
-  };
-  function errorReason(reason, message = "翻译任务失败") {
-    return reason instanceof Error ? reason : new Error(message);
-  }
-  function abortReason(signal) {
-    return signal.reason instanceof Error ? signal.reason : new DOMException("翻译任务已取消", "AbortError");
-  }
-  function abortableDelay(milliseconds, signal) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener("abort", abort);
-        resolve();
-      }, milliseconds);
-      const abort = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", abort);
-        reject(abortReason(signal));
-      };
-      signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
-    });
-  }
-  var TranslationQuotaGate = class {
-    constructor(now = Date.now, delay = abortableDelay) {
-      this.now = now;
-      this.delay = delay;
-    }
-    #records = /* @__PURE__ */ new Map();
-    tryAcquire(serviceKey, quota, estimatedTokens, priority) {
-      const rpm = Math.max(0, Math.floor(quota?.requestsPerMinute ?? 0));
-      const tpm = Math.max(0, Math.floor(quota?.tokensPerMinute ?? 0));
-      if (rpm === 0 && tpm === 0) return 0;
-      const now = this.now();
-      const records = (this.#records.get(serviceKey) ?? []).filter((record2) => now - record2.startedAt < 6e4);
-      this.#records.set(serviceKey, records);
-      const requestLimit = rpm === 0 ? Number.POSITIVE_INFINITY : priority === "prefetch" ? Math.max(1, Math.floor(rpm * 0.5)) : rpm;
-      const tokenLimit = tpm === 0 ? Number.POSITIVE_INFINITY : priority === "prefetch" ? Math.max(1, Math.floor(tpm * 0.5)) : tpm;
-      const tokenCost = Math.max(1, Math.min(estimatedTokens, tokenLimit));
-      const usedTokens = records.reduce((sum, record2) => sum + record2.tokens, 0);
-      if (records.length < requestLimit && usedTokens + tokenCost <= tokenLimit) {
-        records.push({ startedAt: now, tokens: tokenCost });
-        return 0;
-      }
-      const next = records.length > 0 ? Math.min(...records.map((record2) => record2.startedAt + 6e4)) : now + 6e4;
-      return Math.max(50, next - now + 1);
-    }
-    clear() {
-      this.#records.clear();
-    }
-  };
-  var TranslationTaskManager = class {
-    #maxConcurrent;
-    #maxPrefetchConcurrent;
-    #quota;
-    #queue = [];
-    #entries = /* @__PURE__ */ new Map();
-    #activeCount = 0;
-    #activePrefetchCount = 0;
-    #sequence = 0;
-    #destroyed = false;
-    #wake;
-    #preparing = 0;
-    /** Reserve launch order while visible text is hashed/batched, never while awaiting AI. */
-    holdPrefetch(signal) {
-      this.#preparing++;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        this.#preparing--;
-        signal?.removeEventListener("abort", release);
-        queueMicrotask(() => this.#drain());
-      };
-      signal?.addEventListener("abort", release, { once: true });
-      if (signal?.aborted) release();
-      return release;
-    }
-    constructor(options = {}) {
-      this.#maxConcurrent = options.maxConcurrent ?? TRANSLATION_MAX_CONCURRENT;
-      if (!Number.isSafeInteger(this.#maxConcurrent) || this.#maxConcurrent < 1) {
-        throw new RangeError("maxConcurrent must be a positive integer");
-      }
-      this.#maxPrefetchConcurrent = this.#maxConcurrent === 1 ? 1 : Math.max(1, Math.min(options.maxPrefetchConcurrent ?? TRANSLATION_MAX_PREFETCH_CONCURRENT, this.#maxConcurrent - 1));
-      this.#quota = new TranslationQuotaGate(options.now, options.delay);
-    }
-    request(options, operation) {
-      if (this.#destroyed) return Promise.reject(new Error("翻译任务管理器已销毁"));
-      const key = options.key.trim();
-      if (!key || !options.serviceKey.trim()) return Promise.reject(new Error("翻译任务 key/serviceKey 不能为空"));
-      if (options.signal.aborted) return Promise.reject(abortReason(options.signal));
-      const existing = this.#entries.get(key);
-      if (existing && !existing.settled && !existing.controller.signal.aborted) {
-        this.#promoteEntry(existing, options.priority);
-        return this.#subscribe(existing, options.signal);
-      }
-      let resolve;
-      let reject;
-      const promise = new Promise((resolvePromise, rejectPromise) => {
-        resolve = resolvePromise;
-        reject = rejectPromise;
-      });
-      const entry = {
-        key,
-        serviceKey: options.serviceKey.trim(),
-        quota: options.quota,
-        estimatedTokens: Math.max(1, options.estimatedTokens ?? 1),
-        priority: options.priority,
-        sequence: this.#sequence,
-        queued: measureRequest("queue", { priority: options.priority, category: "translation" }),
-        controller: new AbortController(),
-        operation,
-        promise,
-        resolve,
-        reject,
-        subscribers: 0,
-        started: false,
-        settled: false,
-        countedAsPrefetch: false
-      };
-      this.#sequence += 1;
-      this.#entries.set(key, entry);
-      this.#queue.push(entry);
-      this.#sortQueue();
-      queueMicrotask(() => this.#drain());
-      return this.#subscribe(entry, options.signal);
-    }
-    promote(key, priority = "visible") {
-      const entry = this.#entries.get(key);
-      if (!entry || entry.settled || entry.controller.signal.aborted) return false;
-      this.#promoteEntry(entry, priority);
-      return true;
-    }
-    snapshot() {
-      return Object.freeze({ active: this.#activeCount, queued: this.#queue.length });
-    }
-    foregroundKeys = /* @__PURE__ */ new Set();
-    setForeground(keys) {
-      this.foregroundKeys = new Set(keys);
-      this.#sortQueue();
-    }
-    deprioritize(key) {
-      const entry = this.#entries.get(key);
-      if (!entry || entry.started || entry.settled) return;
-      entry.priority = "prefetch";
-      this.#sortQueue();
-      queueMicrotask(() => this.#drain());
-    }
-    status(key) {
-      const entry = this.#entries.get(key);
-      if (!entry || entry.settled) return;
-      return entry.started ? "等待接口响应" : "排队中（并发或额度限制）";
-    }
-    destroy() {
-      if (this.#destroyed) return;
-      this.#destroyed = true;
-      this.#wake?.abort();
-      this.#wake = void 0;
-      this.#quota.clear();
-      for (const entry of [...this.#entries.values()]) this.#cancelEntry(entry, new Error("翻译任务管理器已销毁"));
-    }
-    #promoteEntry(entry, priority) {
-      if (PRIORITY_ORDER[priority] >= PRIORITY_ORDER[entry.priority]) return;
-      if (entry.countedAsPrefetch) {
-        entry.countedAsPrefetch = false;
-        this.#activePrefetchCount = Math.max(0, this.#activePrefetchCount - 1);
-      }
-      entry.priority = priority;
-      this.#sortQueue();
-      queueMicrotask(() => this.#drain());
-    }
-    #subscribe(entry, signal) {
-      entry.subscribers += 1;
-      return new Promise((resolve, reject) => {
-        let active = true;
-        const finish = (callback) => {
-          if (!active) return;
-          active = false;
-          signal.removeEventListener("abort", onAbort);
-          entry.subscribers = Math.max(0, entry.subscribers - 1);
-          callback();
-        };
-        const onAbort = () => {
-          const reason = abortReason(signal);
-          finish(() => reject(reason));
-          if (entry.subscribers === 0 && !entry.settled) this.#cancelEntry(entry, reason);
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        entry.promise.then(
-          (value) => finish(() => resolve(value)),
-          (error) => finish(() => reject(errorReason(error)))
-        );
-      });
-    }
-    #cancelEntry(entry, reason) {
-      if (entry.settled) return;
-      if (entry.started) {
-        if (this.#entries.get(entry.key) === entry) this.#entries.delete(entry.key);
-        entry.controller.abort(reason);
-        return;
-      }
-      const index = this.#queue.indexOf(entry);
-      if (index >= 0) this.#queue.splice(index, 1);
-      this.#settle(entry, false, reason);
-      queueMicrotask(() => this.#drain());
-    }
-    #sortQueue() {
-      this.#queue.sort((left, right) => Number(this.foregroundKeys.has(right.key)) - Number(this.foregroundKeys.has(left.key)) || PRIORITY_ORDER[left.priority] - PRIORITY_ORDER[right.priority] || left.sequence - right.sequence);
-    }
-    #drain() {
-      this.#wake?.abort();
-      this.#wake = void 0;
-      while (!this.#destroyed && this.#activeCount < this.#maxConcurrent) {
-        this.#sortQueue();
-        let wait = Infinity;
-        const nextIndex = this.#queue.findIndex((entry2) => {
-          if (entry2.priority === "prefetch" && (this.#preparing > 0 || this.#activePrefetchCount >= this.#maxPrefetchConcurrent)) return false;
-          const delay = this.#quota.tryAcquire(entry2.serviceKey, entry2.quota, entry2.estimatedTokens, entry2.priority);
-          if (!delay) return true;
-          wait = Math.min(wait, delay);
-          return false;
-        });
-        if (nextIndex < 0) {
-          if (Number.isFinite(wait)) {
-            const wake = new AbortController();
-            this.#wake = wake;
-            void this.#quota.delay(wait, wake.signal).then(() => {
-              if (!wake.signal.aborted) this.#drain();
-            }, () => void 0);
-          }
-          break;
-        }
-        const entry = this.#queue.splice(nextIndex, 1)[0];
-        if (!entry || entry.settled) continue;
-        entry.started = true;
-        entry.queued.finish(true);
-        entry.countedAsPrefetch = entry.priority === "prefetch";
-        this.#activeCount += 1;
-        if (entry.countedAsPrefetch) this.#activePrefetchCount += 1;
-        void this.#execute(entry);
-      }
-    }
-    async #execute(entry) {
-      const aborted = new Promise((_resolve, reject) => {
-        entry.controller.signal.addEventListener("abort", () => reject(abortReason(entry.controller.signal)), { once: true });
-      });
-      try {
-        const operation = entry.operation(entry.controller.signal);
-        const value = await Promise.race([operation, aborted]);
-        this.#settle(entry, true, value);
-      } catch (error) {
-        this.#settle(entry, false, error);
-      } finally {
-        this.#activeCount = Math.max(0, this.#activeCount - 1);
-        if (entry.countedAsPrefetch) this.#activePrefetchCount = Math.max(0, this.#activePrefetchCount - 1);
-        entry.countedAsPrefetch = false;
-        this.#drain();
-      }
-    }
-    #settle(entry, success, value) {
-      if (entry.settled) return;
-      entry.settled = true;
-      if (!entry.started) entry.queued.finish(false);
-      if (this.#entries.get(entry.key) === entry) this.#entries.delete(entry.key);
-      if (success) entry.resolve(value);
-      else entry.reject(errorReason(value));
-    }
-  };
 
   // src/translation/ai-batcher.ts
   var rank = { "visible-batch": -1, interactive: 0, visible: 1, prefetch: 2 };
@@ -1850,10 +1882,18 @@
           const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, (signal) => translateAiBatch(remaining, this.ai, signal, preview));
           this.setForeground(this.foregroundKeys);
           try {
-            const values = await request;
+            const values = await request.catch((error) => {
+              if (error instanceof InvalidSectionsError && error.translations.some(Boolean)) return error.translations;
+              throw error;
+            });
             values.forEach((value, index) => {
               const key = remaining[index]?.key;
               for (const job of jobs) if (job.key === key && !job.cancelled && !job.delivered) {
+                if (!value) {
+                  job.delivered = true;
+                  job.reject(new Error("AI 译文占位符不匹配或缺少段落，请重试本段"));
+                  continue;
+                }
                 if (job.lastPreview !== value) job.partial(value);
                 job.delivered = true;
                 job.resolve(value);
@@ -2128,10 +2168,11 @@
     return chunks;
   }
   var TranslationWorkerController = class extends ScrollIdleQueue {
-    tasks = new TranslationTaskManager({ maxConcurrent: 6, maxPrefetchConcurrent: 2 });
+    tasks;
     batcher;
-    constructor(ai) {
+    constructor(ai, quota = new TranslationQuotaGate()) {
       super();
+      this.tasks = new TranslationTaskManager({ maxConcurrent: 6, maxPrefetchConcurrent: 2, quota });
       this.batcher = new AiBatcher(ai, this.tasks);
     }
     preprocess(text, ai) {
@@ -2153,8 +2194,15 @@
     key = siteKey("translations:v1");
     values = /* @__PURE__ */ new Map();
     timer;
+    generationKey = this.key + ":generation";
+    generation = GM_getValue(this.generationKey, 0);
+    dirty = /* @__PURE__ */ new Set();
     constructor() {
+      this.reload();
+    }
+    reload() {
       const stored2 = GM_getValue(this.key, []);
+      this.values.clear();
       if (Array.isArray(stored2)) for (const item of stored2) {
         if (!Array.isArray(item) || typeof item[0] !== "string") continue;
         const entry = item[1];
@@ -2162,7 +2210,17 @@
       }
       this.trim();
     }
+    syncGeneration() {
+      const current = GM_getValue(this.generationKey, 0);
+      if (current !== this.generation) {
+        this.generation = current;
+        this.dirty.clear();
+        this.reload();
+      }
+      return current;
+    }
     get(key) {
+      this.syncGeneration();
       const item = this.values.get(key);
       if (!item) return;
       if (item.expires <= Date.now()) {
@@ -2177,38 +2235,59 @@
     matching(prefix) {
       return [...this.values].filter(([key, entry]) => key.startsWith(prefix) && entry.expires > Date.now()).map(([key, entry]) => [key, entry.text]);
     }
-    set(key, text) {
+    set(key, text, generation) {
+      const current = this.syncGeneration();
+      if (generation !== void 0 && generation !== current) return;
+      this.dirty.add(key);
       this.values.delete(key);
       this.values.set(key, { text, expires: Date.now() + TTL });
       this.trim();
       this.timer ??= setTimeout(() => this.flush(), 600);
     }
     trim() {
-      let size = [...this.values.values()].reduce((sum, entry) => sum + entry.text.length, 0);
+      let size = [...this.values].reduce((sum, [key, entry]) => sum + key.length + entry.text.length, 0);
       for (const [key, entry] of this.values) {
         if (this.values.size <= 500 && size <= 5e5) break;
         this.values.delete(key);
-        size -= entry.text.length;
+        this.dirty.delete(key);
+        size -= key.length + entry.text.length;
       }
     }
     clear() {
+      clearTimeout(this.timer);
+      this.timer = void 0;
       this.values.clear();
-      this.flush();
+      this.dirty.clear();
+      GM_setValue(this.key, []);
+      this.generation = GM_getValue(this.generationKey, 0) + 1;
+      GM_setValue(this.generationKey, this.generation);
     }
     flush() {
       clearTimeout(this.timer);
       this.timer = void 0;
+      this.syncGeneration();
+      if (!this.dirty.size) return;
+      const changed = [...this.values].filter(([key]) => this.dirty.has(key));
+      this.reload();
+      for (const [key, entry] of changed) {
+        this.values.delete(key);
+        this.values.set(key, entry);
+        this.dirty.add(key);
+      }
+      this.trim();
       try {
         GM_setValue(this.key, [...this.values]);
+        this.dirty.clear();
       } catch {
       }
     }
   };
   var TranslationService = class {
-    constructor(settings, cache) {
+    constructor(settings, cache, quota = new TranslationQuotaGate()) {
       this.settings = settings;
       this.cache = cache;
-      this.worker = new TranslationWorkerController(settings.ai);
+      this.quota = quota;
+      this.worker = new TranslationWorkerController(settings.ai, quota);
     }
     aiInflight = /* @__PURE__ */ new Map();
     foregroundOwner;
@@ -2264,6 +2343,7 @@
       }
     }
     async translateSection(text, owner, priority, signal, onPartial, context) {
+      const generation = this.cache.syncGeneration();
       const values = [];
       for (const source of this.worker.preprocess(text, this.settings.provider === "ai")) {
         signal.throwIfAborted();
@@ -2323,7 +2403,7 @@
               ).then((value) => {
                 controller.signal.throwIfAborted();
                 const translated2 = this.worker.format(source, value);
-                this.cache.set(key, translated2);
+                this.cache.set(key, translated2, generation);
                 return translated2;
               }).finally(() => {
                 if (this.aiInflight.get(key)?.controller === controller) this.aiInflight.delete(key);
@@ -2365,7 +2445,7 @@
                   for (const callback of this.partialListeners.get(key) ?? []) callback(partial);
                 }, context);
                 requestSignal.throwIfAborted();
-                this.cache.set(key, translated);
+                this.cache.set(key, translated, generation);
                 success = true;
                 return translated;
               } finally {
@@ -2393,7 +2473,7 @@
     }
     resetPending() {
       this.destroy();
-      this.worker = new TranslationWorkerController(this.settings.ai);
+      this.worker = new TranslationWorkerController(this.settings.ai, this.quota);
     }
   };
 
@@ -2450,7 +2530,7 @@
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["hidden", "collapsed", "aria-hidden", "aria-expanded", "open", "class", "style", "slot", "id", "thingid", "post-id", "lang", "data-testid"]
+        attributeFilter: ["hidden", "collapsed", "aria-hidden", "aria-expanded", "open", "class", "style", "slot", "id", "thingid", "post-id", "data-post-id", "data-fullname", "permalink", "content-href", "href", "lang", "data-testid"]
       });
       document.addEventListener("visibilitychange", this.onVisibility);
       document.addEventListener("click", this.onCommentExpansion, true);
@@ -2461,6 +2541,7 @@
     }
     entries = /* @__PURE__ */ new Map();
     detached = /* @__PURE__ */ new Map();
+    cacheGeneration = 0;
     completedParagraphs = /* @__PURE__ */ new Map();
     nearObserver;
     visibleObserver;
@@ -2473,6 +2554,12 @@
     translationOnly;
     tabTitle = new TabTitle();
     feed = new FeedDeduplicator();
+    feedDirty = true;
+    translationOwners = /* @__PURE__ */ new WeakMap();
+    clearParagraphCache() {
+      this.completedParagraphs.clear();
+      this.cacheGeneration = this.service.cache.syncGeneration();
+    }
     setTranslationTheme(theme) {
       this.settings.translationTheme = theme;
       for (const entry of this.entries.values()) for (const box of [entry.box, ...entry.inlineBoxes]) if (box) box.dataset.translationTheme = theme;
@@ -2481,7 +2568,16 @@
       let relevant = location.href !== this.route;
       for (const record2 of records) {
         const target = record2.target instanceof Element ? record2.target : record2.target.parentElement;
-        if (!target || isOwnedMutation(record2)) continue;
+        if (!target) continue;
+        for (const node of record2.removedNodes) {
+          const entry = this.translationOwners.get(node);
+          if (entry && !node.isConnected && this.entries.get(entry.element) === entry && (entry.box === node || entry.inlineBoxes.some((part) => part === node))) {
+            this.roots.add(entry.element);
+            relevant = true;
+          }
+        }
+        if (isOwnedMutation(record2)) continue;
+        if (!this.feedDirty && !isXSite()) this.feedDirty = this.feed.affectsFeed(record2);
         if (record2.type === "childList") {
           for (const node of record2.addedNodes) if (node instanceof Element && !node.matches(OWNED)) this.roots.add(node);
         }
@@ -2493,7 +2589,14 @@
         if (owner) {
           if (record2.type !== "attributes" || !["class", "style", "collapsed", "open", "aria-expanded"].includes(record2.attributeName ?? "")) owner.sourceSignature = null;
           this.roots.add(owner.element);
-        } else if (record2.type !== "childList") this.roots.add(target);
+        } else if (record2.type === "characterData" || record2.type === "childList" && record2.addedNodes.length) {
+          const container = closestContent(target);
+          if (container) this.roots.add(container);
+        } else if (record2.type === "attributes") this.roots.add(target);
+        if (record2.attributeName === "href") {
+          const container = target.closest('article[data-testid="tweet"],shreddit-post,.thing.link,[data-testid="post-container"]');
+          if (container) this.roots.add(container);
+        }
       }
       if (relevant) this.schedule();
     }
@@ -2539,6 +2642,7 @@
     remove(entry) {
       this.detached.delete(entry);
       this.cancel(entry);
+      entry.titleRetry?.remove();
       entry.originals.restore();
       for (const item of entry.inlineBoxes) item.remove();
       entry.box?.remove();
@@ -2549,7 +2653,10 @@
     }
     reconcile() {
       if (this.destroyed) return;
-      this.feed.reconcile();
+      if (this.feedDirty || this.route !== location.href) {
+        this.feed.reconcile();
+        this.feedDirty = false;
+      }
       if (this.route !== location.href) {
         if (this.onProfileNavigation?.()) return;
         this.tabTitle.reset();
@@ -2586,7 +2693,8 @@
           const feedTitle = kind === "title" && isRedditFeedTitle(candidate.element);
           if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
           const known = this.entries.get(candidate.element);
-          if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element) && !/^zh(?:-|$)/i.test(candidate.element.lang) && (known.state !== "done" || known.box?.isConnected)) {
+          const missingBox = known && known.state !== "idle" && (!known.box?.isConnected || known.inlineBoxes.some((part) => !part.isConnected));
+          if (known && known.sourceSignature === known.signature && known.identity === contentIdentity(candidate.element) && !/^zh(?:-|$)/i.test(candidate.element.lang) && !missingBox) {
             if (known.state !== "done") {
               if (isReadable(known.element)) this.start(known);
               else this.cancel(known);
@@ -2602,7 +2710,8 @@
             if (existing) this.remove(existing);
             continue;
           }
-          if (existing && (existing.signature !== signature || existing.identity !== identity || !existing.box?.isConnected && existing.state === "done")) this.remove(existing);
+          const restored = missingBox && existing?.signature === signature && existing.identity === identity ? existing.completed : void 0;
+          if (existing && (existing.signature !== signature || existing.identity !== identity || missingBox)) this.remove(existing);
           if (this.entries.has(element)) {
             const current = this.entries.get(element);
             if (current) {
@@ -2629,7 +2738,7 @@
             near: sameContent ? existing.near : false,
             visible: sameContent ? existing.visible : false,
             state: "idle",
-            completed: /* @__PURE__ */ new Map(),
+            completed: restored ?? /* @__PURE__ */ new Map(),
             inlineBoxes: [],
             originals: new OriginalVisibility(),
             signature,
@@ -2688,40 +2797,51 @@
       const snapshot = x?.snapshot ?? sourceSnapshot(entry.element, origins);
       const plans = translationSectionPlans(snapshot);
       const ai = this.settings.provider === "ai" ? this.settings.ai : void 0;
+      const generation = this.service.cache.syncGeneration();
+      if (generation !== this.cacheGeneration) this.clearParagraphCache();
+      const scope = JSON.stringify([
+        this.settings.provider,
+        ai ? [ai.baseUrl.replace(/\/+$/, ""), ai.model, ai.prompt, TRANSLATION_PROMPT_VERSION, ai.protocol] : null,
+        entry.identity || `node:${entry.owner}`,
+        entry.kind
+      ]);
+      const cachePrefix = `paragraph:v2:${scope.slice(0, -1)},`;
       const paragraphKeys = plans.map((plan) => {
         let node = snapshot;
         for (const index of plan.path) node = node?.childNodes[index];
         const protectedNodes = node instanceof Element ? translationTextPlan(node).protectedNodes.map((item) => item instanceof Element ? item.outerHTML : item.textContent) : [];
-        return `paragraph:v2:${JSON.stringify([this.settings.provider, ai ? [ai.baseUrl.replace(/\/+$/, ""), ai.model, ai.prompt, TRANSLATION_PROMPT_VERSION, ai.protocol] : null, entry.identity || `node:${entry.owner}`, entry.kind, plan.text, protectedNodes, this.settings.profileId, this.settings.profileRevision])}`;
+        return cachePrefix + JSON.stringify([plan.text, protectedNodes, this.settings.profileId, this.settings.profileRevision]).slice(1);
       });
       const postContext = plans.map((item) => item.text).join("\n\n").slice(0, 24e3);
       const previews = /* @__PURE__ */ new Map();
-      const previous = entry.identity ? new Map([...this.service.cache.matching("paragraph:v2:"), ...this.completedParagraphs]) : /* @__PURE__ */ new Map();
+      const previewCandidates = () => {
+        const candidates = [];
+        for (const [key, value] of this.service.cache.matching(cachePrefix)) {
+          try {
+            const parsed = JSON.parse(key.slice("paragraph:v2:".length));
+            if (!Array.isArray(parsed)) continue;
+            const parts = parsed;
+            if (typeof parts[4] !== "string" || !Array.isArray(parts[5]) || parts[5].length || parts[6] !== (this.settings.profileId ?? null) || parts[7] !== (this.settings.profileRevision ?? null)) continue;
+            const prefix = parts[4].replace(/(?:\.{3}|…)\s*$/, "").trimEnd();
+            if (prefix) candidates.push([prefix, value]);
+          } catch {
+          }
+        }
+        return candidates.sort(([a], [b]) => b.length - a.length);
+      };
+      let previous;
       plans.forEach((plan) => {
+        if (entry.completed.has(plan.index)) return;
         const key = paragraphKeys[plan.index] ?? "";
-        const cached = this.completedParagraphs.get(key) ?? (entry.identity ? this.service.cache.get(key) : void 0);
+        const cached = entry.identity ? this.service.cache.get(key) : this.completedParagraphs.get(key);
         if (cached !== void 0) {
           entry.completed.set(plan.index, cached);
           return;
         }
-        let longest = 0;
-        for (const [oldKey, value] of previous) {
-          if (!oldKey.startsWith("paragraph:v2:")) continue;
-          try {
-            const parsed = JSON.parse(oldKey.slice("paragraph:v2:".length));
-            if (!Array.isArray(parsed)) continue;
-            const parts = parsed;
-            const source = parts[4];
-            if (typeof source !== "string" || !Array.isArray(parts[5]) || parts[5].length) continue;
-            const prefix = source.replace(/(?:\.{3}|…)\s*$/, "").trimEnd();
-            if (!prefix || prefix.length <= longest || plan.text.length <= prefix.length || !plan.text.startsWith(prefix)) continue;
-            parts[4] = plan.text;
-            if (`paragraph:v2:${JSON.stringify(parts)}` !== key) continue;
-            longest = prefix.length;
-            previews.set(plan.index, value);
-          } catch {
-          }
-        }
+        if (!entry.identity || /⟦\d+⟧/.test(plan.text)) return;
+        previous ??= previewCandidates();
+        const match = previous.find(([prefix]) => plan.text.length > prefix.length && plan.text.startsWith(prefix));
+        if (match) previews.set(plan.index, match[1]);
       });
       const thread = redditContext(entry.element, entry.kind);
       const translations = new Map([...previews, ...entry.completed]);
@@ -2759,6 +2879,7 @@
       else insertionAnchor.after(box);
       entry.box?.remove();
       entry.box = box;
+      this.translationOwners.set(box, entry);
       for (const item of entry.inlineBoxes) item.remove();
       entry.inlineBoxes = [];
       const placements = plans.map((plan) => {
@@ -2792,6 +2913,7 @@
           } else if (placement.anchor?.matches("li,td,th")) placement.anchor.append(part);
           else placement.anchor?.after(part);
           entry.inlineBoxes.push(part);
+          this.translationOwners.set(part, entry);
         }
         for (const separator of x?.separators ?? []) entry.originals.hideRange(separator);
       }
@@ -2858,15 +2980,23 @@
           box.append(reason);
         }
         if (entry.kind === "title" && pending.size === 0 && failed.size === 0) this.tabTitle.update(snapshot.textContent ?? "", box.textContent ?? "");
+        entry.titleRetry?.remove();
+        delete entry.titleRetry;
         if (failed.size) {
           const retry = document.createElement("button");
           retry.dataset.ftOwned = "translation-status";
           retry.type = "button";
           retry.textContent = "翻译失败 · 点击重试";
-          retry.onclick = () => {
+          retry.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
             for (const index of [...failed]) void run(index, true);
           };
-          box.append(retry);
+          if (box instanceof HTMLAnchorElement) {
+            if (slot !== null) retry.setAttribute("slot", slot);
+            box.after(retry);
+            entry.titleRetry = retry;
+          } else box.append(retry);
         }
       };
       const priority = entry.visible ? "visible" : manual ? "interactive" : "prefetch";
@@ -2902,9 +3032,8 @@
           pending.delete(index);
           const key = paragraphKeys[index];
           if (key) {
-            if (entry.identity) this.service.cache.set(key, value);
-            this.completedParagraphs.delete(key);
-            this.completedParagraphs.set(key, value);
+            if (entry.identity) this.service.cache.set(key, value, generation);
+            else if (generation === this.cacheGeneration) this.completedParagraphs.set(key, value);
             while (this.completedParagraphs.size > 500) {
               const oldest = this.completedParagraphs.keys().next().value;
               if (oldest === void 0) break;
@@ -2959,6 +3088,7 @@
       window.removeEventListener("popstate", this.onRoute);
       for (const entry of this.entries.values()) {
         this.cancel(entry);
+        entry.titleRetry?.remove();
         entry.originals.restore();
         for (const item of entry.inlineBoxes) item.remove();
         entry.box?.remove();
@@ -3342,18 +3472,38 @@
     let dirty = false;
     let message = "";
     let models = [];
-    let keyShown = false;
+    let savedBaseUrl = draft.ai.baseUrl;
+    let replacementKey = "";
+    let clearKey = false;
     let request;
     let disposed = false;
+    function cancelRequest() {
+      request?.abort();
+      request = void 0;
+      message = "";
+      host.querySelector(".ft-message")?.remove();
+    }
+    function resetEditor() {
+      cancelRequest();
+      savedBaseUrl = draft.ai.baseUrl;
+      replacementKey = "";
+      clearKey = false;
+      models = [];
+    }
+    function editedAi() {
+      if (draft.ai.apiKey && !replacementKey && !clearKey && draft.ai.baseUrl !== savedBaseUrl && (!draft.ai.baseUrl || !savedBaseUrl || new URL(draft.ai.baseUrl).origin !== new URL(savedBaseUrl).origin)) {
+        throw new Error("服务地址已跨域，请重新输入密钥或选择清除密钥");
+      }
+      return { ...draft.ai, apiKey: replacementKey || (clearKey ? "" : draft.ai.apiKey) };
+    }
     function setSelected(id) {
       if (dirty && !confirm("放弃未保存的 Profile 修改？")) return;
       const profile = listProfiles().profiles.find((item) => item.id === id);
       if (!profile) return;
       selectedId = id;
       draft = copy(profile);
+      resetEditor();
       dirty = false;
-      models = [];
-      message = "";
       render();
     }
     function render() {
@@ -3381,8 +3531,8 @@
           <label>API Base URL<input data-field="baseUrl" value="${escape(draft.ai.baseUrl)}" placeholder="https://api.example.com/v1">
             <div class="ft-muted">仅 HTTPS 或本机 loopback HTTP；自动拼接协议路径</div></label>
           <label>API Key（可留空）<div class="ft-inline">
-            <input data-field="apiKey" type="${keyShown ? "text" : "password"}" autocomplete="off" value="${escape(draft.ai.apiKey)}">
-            <button type="button" data-action="show-key">${keyShown ? "隐藏" : "显示"}</button>
+            <input data-field="apiKey" type="password" autocomplete="new-password" placeholder="${clearKey ? "保存后清除密钥" : draft.ai.apiKey ? "已配置，留空保留原密钥" : "可留空"}">
+            <button type="button" data-action="clear-key" ${draft.ai.apiKey ? "" : "disabled"}>${clearKey ? "撤销清除" : "清除密钥"}</button>
           </div></label>
           <label>模型 ID<div class="ft-inline">
             <input data-field="model" list="ft-profile-models" value="${escape(draft.ai.model)}" placeholder="选择或手动填写">
@@ -3408,6 +3558,8 @@
         </div>
         <div class="ft-muted">${dirty ? "● 存在未保存的修改" : "当前标签页立即生效；其他标签页下次导航或刷新时更新。"}</div>
       </div>`;
+      const keyInput = host.querySelector('[data-field="apiKey"]');
+      if (keyInput) keyInput.value = replacementKey;
     }
     function readFields() {
       host.querySelectorAll("[data-field]").forEach((input) => {
@@ -3417,7 +3569,7 @@
         if (field === "name") draft.name = String(value);
         else if (field === "provider" && ["google", "microsoft", "ai"].includes(String(value))) draft.provider = value;
         else if (field === "baseUrl") draft.ai.baseUrl = String(value);
-        else if (field === "apiKey") draft.ai.apiKey = String(value);
+        else if (field === "apiKey") replacementKey = String(value).trim();
         else if (field === "model") draft.ai.model = String(value);
         else if (field === "prompt") draft.ai.prompt = String(value);
         else if (field === "protocol" && (value === "responses" || value === "chat-completions")) draft.ai.protocol = value;
@@ -3439,7 +3591,9 @@
           if (!Number.isInteger(draft.ai.tokensPerMinute) || draft.ai.tokensPerMinute < 0 || draft.ai.tokensPerMinute > 1e6)
             throw new Error("TPM 超出允许范围");
         }
-        draft = copy(upsertProfile(draft));
+        if (selectedId === listProfiles().activeId && draft.provider === "ai") validateAiProfile(draft.ai);
+        draft = copy(upsertProfile({ ...draft, ai: editedAi() }));
+        resetEditor();
         selectedId = draft.id;
         dirty = false;
         message = "配置保存成功";
@@ -3454,13 +3608,19 @@
     }
     const onInput = (event) => {
       if (!(event.target instanceof Element) || !event.target.hasAttribute("data-field")) return;
+      cancelRequest();
       readFields();
       dirty = true;
     };
     const onChange = (event) => {
       const el = event.target;
       if (!(el instanceof HTMLElement)) return;
+      if (el.dataset.field === "baseUrl") {
+        models = [];
+        host.querySelector("datalist")?.replaceChildren();
+      }
       if (el.dataset.field === "provider" || el.dataset.field === "protocol") {
+        cancelRequest();
         readFields();
         dirty = true;
         render();
@@ -3479,16 +3639,17 @@
       if (action === "new") {
         if (dirty && !confirm("放弃未保存的 Profile 修改？")) return;
         draft = makeProfile("google", "新建 Profile");
+        resetEditor();
         selectedId = draft.id;
         dirty = true;
-        message = "";
-        models = [];
         render();
         return;
       }
-      if (action === "show-key") {
-        readFields();
-        keyShown = !keyShown;
+      if (action === "clear-key") {
+        cancelRequest();
+        replacementKey = "";
+        clearKey = !clearKey;
+        dirty = true;
         render();
         return;
       }
@@ -3517,6 +3678,7 @@
       if (action === "clone") {
         if (dirty && !confirm("放弃未保存的修改并复制已保存的 Profile？")) return;
         draft = copy(cloneProfile(selectedId));
+        resetEditor();
         selectedId = draft.id;
         dirty = false;
         message = "已复制，API Key 需要单独填写";
@@ -3536,6 +3698,7 @@
           removeProfile(selectedId, replacement?.id);
           selectedId = listProfiles().activeId;
           draft = copy(activeProfile());
+          resetEditor();
           dirty = false;
           message = "Profile 已删除";
           if (state.activeId !== listProfiles().activeId) onChanged();
@@ -3554,21 +3717,26 @@
         const controller = request;
         try {
           validateAiProfile(action === "models" ? { ...draft.ai, model: "models" } : draft.ai);
+          const ai = editedAi();
           message = action === "test" ? "正在验证真实翻译请求…" : "正在获取模型…";
           render();
           if (action === "models") {
-            const response = await requestJson(normalizeAiBaseUrl(draft.ai.baseUrl) + "/models", controller.signal, void 0, draft.ai.apiKey);
+            const response = await requestJson(normalizeAiBaseUrl(ai.baseUrl) + "/models", controller.signal, void 0, ai.apiKey);
+            if (controller.signal.aborted) return;
             const items = response && typeof response === "object" && "data" in response ? response.data : [];
             if (!Array.isArray(items)) throw new Error("模型列表格式不正确");
             models = [...new Set(items.flatMap((item) => item && typeof item === "object" && "id" in item && typeof item.id === "string" ? [item.id] : []))].sort();
             message = models.length ? "成功获取 " + models.length + " 个模型" : "未获取到模型，可手动填写";
           } else {
-            const translated = await translateAi("Hello world!", draft.ai, controller.signal);
+            const translated = await translateAi("Hello world!", ai, controller.signal);
+            if (controller.signal.aborted) return;
             message = "连接测试成功：" + translated.slice(0, 80);
           }
         } catch (error) {
           if (controller.signal.aborted) return;
-          message = (error instanceof Error ? error.message : "请求失败") + "；请检查接口、协议、模型或油猴权限";
+          const reason = error instanceof Error ? error.message : "请求失败";
+          const secret = replacementKey || draft.ai.apiKey;
+          message = (secret ? reason.replaceAll(secret, "[已隐藏]") : reason) + "；请检查接口、协议、模型或油猴权限";
         }
         render();
       }
@@ -3589,7 +3757,7 @@
     host.dataset.ftOwned = "controls";
     host.hidden = true;
     document.body.append(host);
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = `
     :host{font:14px/1.5 ui-sans-serif,system-ui,sans-serif;color:#172033;color-scheme:light}
@@ -3637,6 +3805,8 @@
     dialog.append(panel);
     panel.noValidate = true;
     function render() {
+      disposeProfiles?.();
+      fontControls?.destroy();
       panel.replaceChildren();
       const current = read();
       const header = document.createElement("header");
@@ -3787,8 +3957,12 @@
       clear.type = "button";
       clear.textContent = "清除本站译文缓存";
       clear.onclick = () => {
-        clearCache();
-        status.textContent = "本站缓存已清除，已显示的译文保留。";
+        try {
+          clearCache();
+          status.textContent = "本站缓存已清除，已显示的译文保留。";
+        } catch {
+          status.textContent = "清除缓存失败，请检查油猴存储后重试。";
+        }
       };
       cache.append(clear);
       const close = document.createElement("button");
@@ -3798,7 +3972,7 @@
       actions.append(close);
       panel.onsubmit = (event) => {
         event.preventDefault();
-        const next = { ...current };
+        const next = { ...read() };
         if (fontControls && !fontControls.valid()) {
           activate("fonts");
           fontSection?.querySelector("input:invalid")?.reportValidity();
@@ -4262,7 +4436,7 @@
 [data-ft-owned="translation"] a{color:#1d9bf0;text-decoration:none;overflow-wrap:anywhere}
 [data-ft-owned="translation"] a:hover{text-decoration:underline}
 [data-ft-owned="translation"] pre{white-space:pre-wrap}
-[data-ft-owned="translation"] button{font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid #8888;border-radius:6px;padding:4px 8px;cursor:pointer}
+[data-ft-owned="translation"] button,button[data-ft-owned="translation-status"]{font:inherit;font-size:12px;color:inherit;background:transparent;border:1px solid #8888;border-radius:6px;padding:4px 8px;cursor:pointer}
 [data-ft-owned="translation"] .hnr-translation-placeholder{display:block;min-height:1.65em;min-height:1lh;opacity:.45;overflow-anchor:none}
 [data-ft-owned="translation"] :is(.hnr-translation-placeholder,.hnr-translation-placeholder *, .hnr-translation-section.is-loading,.hnr-translation-section.is-streaming),[data-ft-owned="translation"] :is(.hnr-translation-placeholder,.hnr-translation-placeholder *)::before,[data-ft-owned="translation"] :is(.hnr-translation-placeholder,.hnr-translation-placeholder *)::after{animation:none!important;transition:none!important}
 [data-ft-owned="translation"] .hnr-translation-placeholder::after{content:'…';font-size:12px}
@@ -4334,11 +4508,12 @@ article[data-testid="tweet"] [data-ft-owned="translation"]{height:auto;max-heigh
     const redditMedia = new RedditMediaResize();
     const redditAds = new RedditAds();
     const cache = new TranslationCache();
+    const quota = new TranslationQuotaGate();
     let runtime;
     const restart = () => {
       runtime?.destroy();
       runtime = void 0;
-      if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache), () => {
+      if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache, quota), () => {
         const next = loadSettings();
         if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision) return false;
         settings = next;
@@ -4360,7 +4535,10 @@ article[data-testid="tweet"] [data-ft-owned="translation"]{height:auto;max-heigh
       fonts.update(next.fonts);
       if (styleOnly && runtime) runtime.setTranslationTheme(next.translationTheme);
       else restart();
-    }, () => cache.clear(), reloadProfile);
+    }, () => {
+      cache.clear();
+      runtime?.clearParagraphCache();
+    }, reloadProfile);
     restart();
     window.addEventListener("pagehide", (event) => {
       runtime?.destroy();
