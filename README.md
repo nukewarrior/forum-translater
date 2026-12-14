@@ -2,16 +2,22 @@
 
 > Reddit 与 X/Twitter 的逐段中文翻译脚本。支持 Google、Microsoft 和多个自定义 AI Profile，兼容 OpenAI Responses API 与 Chat Completions API。
 
-**版本：0.3.6（Reddit / X 设置独立）** · MIT License · 基于 [sunbigfly/forum-translater](https://github.com/sunbigfly/forum-translater) 定制
+**[0.3.7 更新记录](CHANGELOG.md#037)** · MIT License · 基于 [sunbigfly/forum-translater](https://github.com/sunbigfly/forum-translater) 定制
 
 ## 安装
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 使用本仓库通过验证的 `dist/forum-translator.user.js` 发布版替换原来的脚本；正式发布之前不要安装尚未测试的开发分支。
+2. [安装或更新论坛译读](https://raw.githubusercontent.com/nukewarrior/forum-translater/main/dist/forum-translator.user.js)，在 Tampermonkey 中确认后刷新已打开的 Reddit 和 X 页面。
 3. 打开 Reddit 或 X/Twitter，从 Tampermonkey 菜单打开「翻译设置」。
 4. 默认只有一个 Google 翻译 Profile；在「翻译配置」中可添加 Microsoft 或自定义 AI Profile。
 
 本 fork 为覆盖升级，保留原脚本的 `@name` 和 `@namespace` 以沿用 Tampermonkey 脚本身份。**请勿同时启用上游版和本 fork**，以免重复翻译。
+
+## 在 X 上切换原文和译文
+
+在 Tampermonkey 菜单打开「X 翻译设置」→「翻译范围」，勾选「开启 X 全站自动翻译」和「推文、回复与引用推文」，再点「保存并应用」。升级会保留原有开关状态。
+
+如果 X 已自动显示中文，点击帖子上的「显示原文」即可查看脚本生成的逐段译文。点击「显示翻译」切回 X 原生译文时，脚本会移除该帖的译文，包括正在加载的占位符。
 
 ## 多 Profile
 
@@ -32,15 +38,17 @@
 | --- | --- |
 | Base URL | `https://api.example.com/v1` 或 `https://api.deepseek.com` 等服务提供商的 Base URL；不包含 `/responses` 或 `/chat/completions` |
 | 安全限制 | 只接受 HTTPS，或 `localhost`、`127.0.0.1`、`[::1]` 上的 HTTP |
-| API Key | 可留空；空值不发送 `Authorization` 请求头 |
+| API Key | 新建时可留空。编辑时已保存的密钥不会回填，留空保留原值，输入新值可替换。要移除密钥，点击「清除密钥」后保存 |
 | 模型 | 自动获取或直接输入 |
 | 协议 | 每个 Profile 独立选择 Responses / Chat Completions |
 | 提示词 | 内置稳定翻译规则 + Profile 独立补充偏好 |
 | 思考 / Fast | 仅在显式启用时发送相应兼容参数；服务商是否支持以实际响应为准 |
 
-优先使用流式输出。服务端明确拒绝流式请求且尚未输出有效正文时，允许尝试一次非流式请求；不因网络超时、部分流式输出等不确定状态盲目重发。
+更换 Base URL 的协议、主机或端口时，请重新输入密钥或选择清除密钥。没有配置密钥时，请求会省略 `Authorization` 请求头。
 
-## 保留的阅读能力
+优先使用流式输出。服务端明确拒绝流式请求且尚未输出有效正文时，脚本会尝试一次非流式请求。已有部分译文后连接中断，请手动重试。批量响应正常结束时，若个别段落缺失或丢失链接、代码标记，可只重试失败段落。
+
+## 阅读功能
 
 - Reddit 帖子详情/搜索标题、正文、评论，X 推文、回复、引用及长帖逐段翻译。
 - Reddit 首页和板块信息流的帖子标题可在「翻译范围」单独开启（默认关闭）；中英双语上下排列，译文保留帖子链接，并复用现有可视区调度、缓存与「只显示译文」模式。
@@ -61,20 +69,14 @@
 - 保留旧共享数据供回退；不再自动清理历史单词本和词汇数据。旧共享译文缓存不迁移，两站分别按需建立缓存。
 - 升级后刷新 Reddit 和 X 已打开的页面，停止旧脚本继续写入共享数据。旧共享开关值会原样保留：若此前关闭 X 时连带关闭 Reddit，请在 Reddit 单独开启一次，之后互不影响。
 - 每个 Profile 有独立 ID 和配置版本号，译文缓存按站点及 Profile 隔离。重命名不使缓存失效，修改关键翻译参数会使旧缓存无法命中。
+- 在「缓存与说明」中点击「清除本站译文缓存」，已显示的译文会保留。清除前发出的请求即使稍后完成，也不会把结果重新写入缓存。
 - 配置及密钥仅保存在当前 Tampermonkey 环境中，无跨设备同步、导入导出或云端备份。
 - Tampermonkey 存储不是加密保险箱。脚本会把待译文字发送给你选中的翻译服务，可能产生服务费用。
 - 只支持 `Reddit` 和 `X/Twitter` 指定页面，不自动在其他网站执行。
 
 ## 开发与验证
 
-源代码在 `src/`，测试在 `tests/`；生成脚本为 `dist/forum-translator.user.js`。
-
-```bash
-npm ci
-npm run verify
-```
-
-验证包含 TypeScript 类型检查、esbuild 打包、Vitest 与发布产物审计。开发分支的 CI 状态见仓库 Actions。发布版必须先完成构建和实机验证。
+源代码在 `src/`，测试在 `tests/`。依赖安装、类型检查、构建、测试和产物审计统一在 [GitHub Actions](https://github.com/nukewarrior/forum-translater/actions/workflows/branch-verify.yml) 执行。主分支验证通过后，工作流自动更新 `main.js` 和 `dist/`。浏览器验证使用生成的 `dist/forum-translator.user.js`。
 
 ### 许可证与致谢
 
