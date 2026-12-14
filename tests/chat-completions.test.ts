@@ -82,7 +82,7 @@ it('retries once without streaming only after an explicit unsupported-stream err
   await expect(translateAi('Hello', ai, new AbortController().signal)).resolves.toBe('你好');
   expect(transport).toHaveBeenCalledTimes(2);
   const session = transport.mock.calls[0]?.[0].headers?.['X-Magpie-Session'];
-  expect(session).toBeTruthy();
+  expect(session).toMatch(/^[\x20-\x7e]{1,128}$/);
   expect(transport.mock.calls[1]?.[0].headers?.['X-Magpie-Session']).toBe(session);
   expect(JSON.parse(String(transport.mock.calls[0]?.[0].data)).stream).toBe(true);
   expect(JSON.parse(String(transport.mock.calls[1]?.[0].data)).stream).toBe(false);

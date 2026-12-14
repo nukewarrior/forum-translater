@@ -453,7 +453,7 @@ it('keeps queued Responses batches grouped by their original Magpie page and pro
   const titles: string[] = [];
   vi.stubGlobal('GM_xmlhttpRequest', (options: GmRequestOptions) => {
     const header = options.headers?.['X-Magpie-Session'] ?? '';
-    titles.push(Buffer.from(header, 'latin1').toString('utf8'));
+    titles.push(header);
     queueMicrotask(() => options.onload?.({ status: 200, responseText: body }));
     return { abort: vi.fn() };
   });
@@ -466,14 +466,15 @@ it('keeps queued Responses batches grouped by their original Magpie page and pro
   await vi.advanceTimersByTimeAsync(25);
   await Promise.all([first, second]);
   expect(titles).toHaveLength(2);
-  expect(titles[0]).toMatch(/^X · 首页推荐 · /);
-  expect(titles[1]).toMatch(/^X · 推文详情 · @OpenAI · \d\d:\d\d · [a-f0-9]{8}$/);
+  expect(titles[0]).toMatch(/^X \/ Home \/ /);
+  expect(titles[1]).toMatch(/^X \/ Post \/ @OpenAI \/ \d\d:\d\d \/ [a-f0-9]{8}$/);
   await translateAi('Hello ⟦0⟧', profile, signal);
   expect(titles[2]).toBe(titles[1]);
   await translateAi('Hello ⟦0⟧', { ...profile }, signal);
   expect(titles[3]).not.toBe(titles[1]);
   vi.stubGlobal('location', new URL('https://www.reddit.com/r/selfhosted/comments/abc/private/'));
   await translateAi('Hello ⟦0⟧', profile, signal);
-  expect(titles[4]).toMatch(/^Reddit · 帖子详情 · r\/selfhosted · \d\d:\d\d · [a-f0-9]{8}$/);
+  for (const title of titles) expect(title).toMatch(/^[\x20-\x7e]{1,128}$/);
+  expect(titles[4]).toMatch(/^Reddit \/ Post \/ r\/selfhosted \/ \d\d:\d\d \/ [a-f0-9]{8}$/);
   batcher.destroy(); tasks.destroy();
 });

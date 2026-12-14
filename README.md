@@ -2,7 +2,7 @@
 
 > Reddit 与 X/Twitter 的逐段中文翻译脚本。支持 Google、Microsoft 和多个自定义 AI Profile，兼容 OpenAI Responses API 与 Chat Completions API。
 
-**[0.3.9 更新记录](CHANGELOG.md#039)** · MIT License · 基于 [sunbigfly/forum-translater](https://github.com/sunbigfly/forum-translater) 定制
+**[0.3.10 更新记录](CHANGELOG.md#0310)** · MIT License · 基于 [sunbigfly/forum-translater](https://github.com/sunbigfly/forum-translater) 定制
 
 ## 安装
 
@@ -41,7 +41,7 @@
 | API Key | 新建时可留空。编辑时已保存的密钥不会回填，留空保留原值，输入新值可替换。要移除密钥，点击「清除密钥」后保存 |
 | 模型 | 自动获取或直接输入 |
 | 协议 | 每个 Profile 独立选择 Responses / Chat Completions |
-| Magpie 中文会话标识 | 所有自定义 AI 翻译请求自动携带此标识，包括发往其他兼容服务的请求。无需设置。两种协议均通过 `X-Magpie-Session` 发送类似 `Reddit · 帖子详情 · r/selfhosted · 17:23 · a81c39de` 的标识。X 推文会包含作者账号。不会将搜索词、完整 URL 或正文写入标识。刷新、切页或切换 Profile 后重新分组，自动重试沿用原标识。 |
+| Magpie 会话标识 | 所有自定义 AI 翻译请求自动携带此标识，包括发往其他兼容服务的请求。无需设置。两种协议均通过 `X-Magpie-Session` 发送类似 `Reddit / Post / r/selfhosted / 17:23 / a81c39de` 的标识。X 推文会包含作者账号。不会将搜索词、完整 URL 或正文写入标识。刷新、切页或切换 Profile 后重新分组，自动重试沿用原标识。 |
 | 提示词 | 内置稳定翻译规则 + Profile 独立补充偏好 |
 | 思考 / Fast | 仅在显式启用时发送相应兼容参数；服务商是否支持以实际响应为准 |
 
