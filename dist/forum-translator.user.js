@@ -3,7 +3,7 @@
 // @name:en      Forum Translator
 // @description:en Translate Reddit and X with multiple translation profiles, OpenAI-compatible APIs, and adjustable typography.
 // @namespace    sunbigfly/forum-translater
-// @version      0.3.9
+// @version      0.3.10
 // @description  Reddit 首页及板块标题双语翻译，支持多翻译 Profile、跨页面缓存及 X 原生布局。
 // @homepageURL  https://github.com/nukewarrior/forum-translater
 // @supportURL   https://github.com/nukewarrior/forum-translater/issues
@@ -714,26 +714,25 @@
   function pageLabel(host, path) {
     if (isXSite(host)) {
       const post = /^\/([a-zA-Z0-9_]{1,15})\/status\/\d+/.exec(path);
-      if (post && post[1] !== "i") return "X · 推文详情 · @" + post[1];
-      if (/^\/i\/(?:web\/)?status\//.test(path)) return "X · 推文详情";
-      if (/^\/search\/?$/.test(path)) return "X · 搜索";
-      if (/^\/explore(?:\/|$)/.test(path)) return "X · 探索";
-      if (/^\/(?:home\/?)?$/.test(path)) return "X · 首页推荐";
-      return "X · 页面翻译";
+      if (post && post[1] !== "i") return "X / Post / @" + post[1];
+      if (/^\/i\/(?:web\/)?status\//.test(path)) return "X / Post";
+      if (/^\/search\/?$/.test(path)) return "X / Search";
+      if (/^\/explore(?:\/|$)/.test(path)) return "X / Explore";
+      if (/^\/(?:home\/?)?$/.test(path)) return "X / Home";
+      return "X / Page";
     }
     const community = /^\/r\/([a-zA-Z0-9_]{1,32})(?:\/|$)/.exec(path)?.[1];
-    const suffix = community ? " · r/" + community : "";
-    if (/^\/(?:r\/[^/]+\/)?comments\//.test(path)) return "Reddit · 帖子详情" + suffix;
-    if (/^\/(?:r\/[^/]+\/)?search\/?$/.test(path)) return "Reddit · 搜索" + suffix;
-    return community ? "Reddit · 社区" + suffix : "Reddit · 首页推荐";
+    const suffix = community ? " / r/" + community : "";
+    if (/^\/(?:r\/[^/]+\/)?comments\//.test(path)) return "Reddit / Post" + suffix;
+    if (/^\/(?:r\/[^/]+\/)?search\/?$/.test(path)) return "Reddit / Search" + suffix;
+    return community ? "Reddit / Community" + suffix : "Reddit / Home";
   }
   function magpieSession(ai) {
     const { href, hostname, pathname } = location;
     const current = sessions.get(ai);
     if (current?.route === href) return current.header;
     const time = (/* @__PURE__ */ new Date()).toTimeString().slice(0, 5);
-    const title = pageLabel(hostname, pathname) + " · " + time + " · " + crypto.randomUUID().slice(0, 8);
-    const header = String.fromCharCode(...new TextEncoder().encode(title));
+    const header = pageLabel(hostname, pathname) + " / " + time + " / " + crypto.randomUUID().slice(0, 8);
     sessions.set(ai, { route: href, header });
     return header;
   }
