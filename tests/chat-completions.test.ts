@@ -79,7 +79,7 @@ it('retries once without streaming only after an explicit unsupported-stream err
     return { abort: vi.fn() };
   });
   vi.stubGlobal('GM_xmlhttpRequest', transport);
-  await expect(translateAi('Hello', { ...ai, magpieSession: true }, new AbortController().signal)).resolves.toBe('你好');
+  await expect(translateAi('Hello', ai, new AbortController().signal)).resolves.toBe('你好');
   expect(transport).toHaveBeenCalledTimes(2);
   const session = transport.mock.calls[0]?.[0].headers?.['X-Magpie-Session'];
   expect(session).toBeTruthy();

@@ -20,8 +20,7 @@ function pageLabel(host: string, path: string): string {
   return community ? 'Reddit · 社区' + suffix : 'Reddit · 首页推荐';
 }
 
-export function magpieSession(ai: AiProfile): string | undefined {
-  if (ai.magpieSession !== true) return;
+export function magpieSession(ai: AiProfile): string {
   const { href, hostname, pathname } = location;
   const current = sessions.get(ai);
   if (current?.route === href) return current.header;

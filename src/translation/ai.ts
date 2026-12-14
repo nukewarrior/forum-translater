@@ -306,7 +306,7 @@ export const aiEntries = (sections: readonly AiSection[]): string => {
   const thread = sections[0]?.context?.thread;
   return JSON.stringify({ ...(thread ? { thread_context: { ...(thread.title ? { title: thread.title } : {}), ...(thread.body ? { body: thread.body } : {}), ...(thread.parents.length ? { parents: thread.parents } : {}) } } : {}), post_context: sharedContext(post, entries), sections: entries });
 };
-export interface AiSection { text: string; context?: TranslationContext; group?: string }
+export interface AiSection { text: string; session?: string; context?: TranslationContext; group?: string }
 
 // Only a normally completed response can carry independently validated sections.
 export class InvalidSectionsError extends Error {
@@ -319,7 +319,7 @@ export function translateAi(source: string, ai: AiProfile, signal: AbortSignal, 
   validateAiProfile(ai);
   return translateAiBatch([{ text: source, ...(context ? { context } : {}) }], ai, signal, (_index, text) => onPartial?.(text)).then(values => values[0] ?? '');
 }
-export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, signal: AbortSignal, onPartial?: (index: number, text: string, complete: boolean) => void, nonStream = false, session = magpieSession(ai)): Promise<string[]> {
+export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, signal: AbortSignal, onPartial?: (index: number, text: string, complete: boolean) => void, nonStream = false, session = sections[0]?.session ?? magpieSession(ai)): Promise<string[]> {
   validateAiProfile(ai);
   const entries = sections.map((section, index) => ({ id: `section_${index}`, text: section.text, before: section.context?.before ?? '', after: section.context?.after ?? '' }));
   const published = new Map<number, StreamedJsonValue>();
@@ -408,7 +408,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
     const options: GmRequestOptions = {
       responseType: nonStream ? 'text' : 'stream', onloadstart: response => { metric.milestone('headers'); if (!nonStream) void consumeStream(response); },
       method: 'POST', url: aiEndpoint(ai), anonymous: true, timeout: 300000,
-      headers: { ...(session ? { 'X-Magpie-Session': session } : {}), ...(ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}), 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+      headers: { 'X-Magpie-Session': session, ...(ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}), 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
       data: JSON.stringify(aiRequestBody(ai, sections, !nonStream)),
       onprogress: response => {
         if (response.responseText) metric.milestone('first-byte');

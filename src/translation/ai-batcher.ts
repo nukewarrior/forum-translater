@@ -4,7 +4,7 @@ import { normalizeAiBaseUrl, type AiProfile } from '../settings';
 import { aiEntries, InvalidSectionsError, translateAiBatch, type AiSection } from './ai';
 import { TranslationTaskManager, type TranslationTaskPriority } from './translation-task-manager';
 interface Job extends AiSection {
-  session: string | undefined;
+  session: string;
   key: string; signal: AbortSignal; priority: TranslationTaskPriority;
   partial: (text: string) => void; resolve: (text: string) => void; reject: (error: unknown) => void;
   cleanup: () => void; cancelled: boolean; delivered: boolean; lastPreview?: string; batch?: { key: string; controller: AbortController; jobs: Job[]; attempt: number };
@@ -96,10 +96,7 @@ export class AiBatcher {
         };
         const characters = aiEntries(remaining).length;
         const priority = jobs.some(job => job.priority === 'visible' || job.priority === 'visible-batch') ? 'visible-batch' : jobs[0]?.priority ?? 'prefetch';
-        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal =>
-          first?.session
-            ? translateAiBatch(remaining, this.ai, signal, preview, false, first.session)
-            : translateAiBatch(remaining, this.ai, signal, preview));
+        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal => translateAiBatch(remaining, this.ai, signal, preview));
         this.setForeground(this.foregroundKeys);
         try {
           const values = await request.catch((error: unknown) => {

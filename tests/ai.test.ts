@@ -225,7 +225,7 @@ it('uses the HN Responses contract and validates protected placeholders', async 
   expect(await translate('Hello ⟦0⟧', settings, new AbortController().signal)).toBe('你好 ⟦0⟧');
   const options = request.mock.calls[0]?.[0];
   expect(options?.url).toBe('https://example.com/v1/responses');
-  expect(options?.headers).not.toHaveProperty('X-Magpie-Session');
+  expect(options?.headers).toHaveProperty('X-Magpie-Session', expect.any(String));
   expect(options?.headers?.Authorization).toBe('Bearer test-only-key');
   if (typeof options?.data !== 'string') throw new Error('Missing JSON request body');
   expect(JSON.parse(options.data)).toMatchObject({ model: 'test-model', stream: true, store: false, reasoning: { effort: 'low' } });
@@ -446,7 +446,8 @@ it.each([false, true])('keeps valid sections only after normal batch completion 
 
 it('keeps queued Responses batches grouped by their original Magpie page and profile', async () => {
   vi.useFakeTimers();
-  const profile = { ...ai, magpieSession: true };
+  // Simulate a saved 0.3.8 profile after an upgrade.
+  const profile = { ...ai, magpieSession: false };
   const tasks = new TranslationTaskManager({ maxConcurrent: 4 });
   const batcher = new AiBatcher(profile, tasks);
   const titles: string[] = [];

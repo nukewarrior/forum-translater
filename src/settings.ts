@@ -5,7 +5,7 @@ export { isXSite } from './site-storage';
 export type Kind = 'title' | 'body' | 'comment';
 export const TRANSLATION_THEMES = { quote: '淡灰引用', plain: '自然正文', weakening: '弱化译文', 'dividing-line': '分隔线', underline: '下划线', highlight: '柔和高亮', paper: '纸张卡片' } as const;
 export type TranslationTheme = keyof typeof TRANSLATION_THEMES;
-export interface AiProfile { baseUrl: string; apiKey: string; model: string; prompt: string; requestsPerMinute: number; tokensPerMinute: number; reasoningEffort?: 'none' | 'low' | 'auto'; fastMode?: boolean; magpieSession?: boolean; protocol?: 'responses' | 'chat-completions' }
+export interface AiProfile { baseUrl: string; apiKey: string; model: string; prompt: string; requestsPerMinute: number; tokensPerMinute: number; reasoningEffort?: 'none' | 'low' | 'auto'; fastMode?: boolean; protocol?: 'responses' | 'chat-completions' }
 export interface Settings {
   fonts: FontSettings;
   translationOnly: boolean; enabled: boolean; title: boolean; redditFeedTitle: boolean; body: boolean; comment: boolean;
@@ -17,7 +17,6 @@ export function normalizeSettings(raw: Partial<Settings>): Settings {
   const value = { ...DEFAULTS, fonts: normalizeFonts(raw.fonts), ai: { ...DEFAULTS.ai } };
   value.ai.reasoningEffort = raw.ai?.reasoningEffort === 'none' ? 'none' : raw.ai?.reasoningEffort === 'auto' ? 'auto' : 'low';
   value.ai.protocol = raw.ai?.protocol === 'chat-completions' ? 'chat-completions' : 'responses';
-  value.ai.magpieSession = raw.ai?.magpieSession === true;
   value.ai.fastMode = raw.ai?.fastMode === true;
   for (const key of ['baseUrl', 'apiKey', 'model', 'prompt'] as const) if (typeof raw.ai?.[key] === 'string') value.ai[key] = raw.ai[key].trim();
   for (const key of ['requestsPerMinute', 'tokensPerMinute'] as const) {

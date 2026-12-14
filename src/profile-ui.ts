@@ -127,8 +127,6 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
               ${(['auto','none','low'] as const).map(value => `<option value="${value}"${draft.ai.reasoningEffort === value ? ' selected' : ''}>${value}</option>`).join('')}
             </select></label>
             <label><input data-field="fastMode" type="checkbox"${draft.ai.fastMode ? ' checked' : ''} style="display:inline;width:auto;margin-right:5px">Fast 模式（服务商支持时）</label>
-            <label><input data-field="magpieSession" type="checkbox"${draft.ai.magpieSession ? ' checked' : ''} style="display:inline;width:auto;margin-right:5px">Magpie 中文会话标识</label>
-            <div class="ft-muted">按页面分组。请求头会向当前服务发送站点、页面类型、社区名或推文作者、时间和短编号。</div>
           </details>
           <button type="button" data-action="test">测试连接（发送真实短文本请求）</button>
         ` : '<div class="ft-muted">公共翻译服务无需 API Key 与模型配置。</div>'}
@@ -160,7 +158,7 @@ export function mountProfileSection(root: HTMLElement, onChanged: () => void): (
       else if (field === 'requestsPerMinute') draft.ai.requestsPerMinute = Number(value);
       else if (field === 'tokensPerMinute') draft.ai.tokensPerMinute = Number(value);
       else if (field === 'reasoningEffort' && ['auto','low','none'].includes(String(value))) draft.ai.reasoningEffort = value as 'auto' | 'none' | 'low';
-      else if (field === 'fastMode' || field === 'magpieSession') draft.ai[field] = Boolean(value);
+      else if (field === 'fastMode') draft.ai.fastMode = Boolean(value);
     });
   }
   function save(): boolean {

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import { AiBatcher } from '../src/translation/ai-batcher';
 import { TranslationTaskManager } from '../src/translation/translation-task-manager';
