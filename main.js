@@ -3,7 +3,7 @@
 // @name:en      Forum Translator
 // @description:en Translate Reddit and X with multiple translation profiles, OpenAI-compatible APIs, and adjustable typography.
 // @namespace    sunbigfly/forum-translater
-// @version      0.3.10
+// @version      0.3.11
 // @description  Reddit 首页及板块标题双语翻译，支持多翻译 Profile、跨页面缓存及 X 原生布局。
 // @homepageURL  https://github.com/nukewarrior/forum-translater
 // @supportURL   https://github.com/nukewarrior/forum-translater/issues
@@ -2523,6 +2523,7 @@
   }
 
   // src/runtime.ts
+  var feedTitles = /* @__PURE__ */ new WeakSet();
   function matchTextStyle(target, source) {
     const style = getComputedStyle(source);
     for (const property of ["font-size", "font-family", "font-weight", "font-style", "line-height", "letter-spacing"]) {
@@ -2568,6 +2569,7 @@
         attributeFilter: ["hidden", "collapsed", "aria-hidden", "aria-expanded", "open", "class", "style", "slot", "id", "thingid", "post-id", "data-post-id", "data-fullname", "permalink", "content-href", "href", "lang", "data-testid"]
       });
       document.addEventListener("visibilitychange", this.onVisibility);
+      if (!isXSite()) window.addEventListener("click", this.onFeedTitleClick, true);
       document.addEventListener("click", this.onCommentExpansion, true);
       document.addEventListener("toggle", this.onCommentExpansion, true);
       window.addEventListener("popstate", this.onRoute);
@@ -2641,6 +2643,14 @@
       entry.sourceSignature ??= sourceSnapshot(entry.element).innerHTML;
       return entry.sourceSignature === entry.signature;
     }
+    onFeedTitleClick = (event) => {
+      if (event.defaultPrevented || event.button !== 0 || !event.detail || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
+      if (!(link instanceof HTMLAnchorElement) || !isRedditFeedTitle(link) || !(link.closest(contentSelector("title")) || link.matches('a.ft-feed-title[data-ft-owned="translation"]')) || feedTitleLink(link) !== link) return;
+      event.preventDefault();
+      event.stopPropagation();
+      window.open(link.href, "_blank", "noopener,noreferrer");
+    };
     onCommentExpansion = (event) => {
       for (const node of event.composedPath()) {
         if (!(node instanceof Element)) continue;
@@ -2727,6 +2737,8 @@
           if (isInactiveXBackground(candidate.element)) continue;
           const { kind } = candidate;
           const feedTitle = kind === "title" && isRedditFeedTitle(candidate.element);
+          if (feedTitle) feedTitles.add(candidate.element);
+          else if (feedTitles.has(candidate.element) && /\/comments\//i.test(location.pathname)) continue;
           if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
           const known = this.entries.get(candidate.element);
           if (/^zh(?:-|$)/i.test(candidate.element.lang) || isNativeXTranslation(candidate.element)) {
@@ -3118,6 +3130,7 @@
       this.mutations.disconnect();
       this.nearObserver.disconnect();
       this.visibleObserver.disconnect();
+      window.removeEventListener("click", this.onFeedTitleClick, true);
       document.removeEventListener("click", this.onCommentExpansion, true);
       document.removeEventListener("toggle", this.onCommentExpansion, true);
       document.removeEventListener("visibilitychange", this.onVisibility);
