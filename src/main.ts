@@ -21,7 +21,8 @@ function boot(): void {
     runtime?.destroy(); runtime = undefined;
     if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache, quota), () => {
       const next = loadSettings();
-      if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision) return false;
+      if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision
+        && next.ai.magpieSession === settings.ai.magpieSession) return false;
       settings = next;
       queueMicrotask(restart);
       return true;

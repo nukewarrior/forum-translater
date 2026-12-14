@@ -1,8 +1,10 @@
+import { magpieSession } from './magpie-session';
 import { retryableTranslationError, withTranslationRetry } from './retry';
 import { normalizeAiBaseUrl, type AiProfile } from '../settings';
 import { aiEntries, InvalidSectionsError, translateAiBatch, type AiSection } from './ai';
 import { TranslationTaskManager, type TranslationTaskPriority } from './translation-task-manager';
 interface Job extends AiSection {
+  session: string | undefined;
   key: string; signal: AbortSignal; priority: TranslationTaskPriority;
   partial: (text: string) => void; resolve: (text: string) => void; reject: (error: unknown) => void;
   cleanup: () => void; cancelled: boolean; delivered: boolean; lastPreview?: string; batch?: { key: string; controller: AbortController; jobs: Job[]; attempt: number };
@@ -45,7 +47,7 @@ export class AiBatcher {
     if (priority === 'visible') priority = 'visible-batch';
     return new Promise((resolve, reject) => {
       signal.throwIfAborted(); normalizeAiBaseUrl(this.ai.baseUrl); if (this.destroyed) { reject(new DOMException('已取消', 'AbortError')); return; }
-      const job: Job = { ...section, key, priority, signal, partial, resolve, reject, cleanup: () => signal.removeEventListener('abort', abort), cancelled: false, delivered: false };
+      const job: Job = { ...section, session: magpieSession(this.ai), key, priority, signal, partial, resolve, reject, cleanup: () => signal.removeEventListener('abort', abort), cancelled: false, delivered: false };
       const abort = (): void => {
         job.cancelled = true; job.cleanup(); this.active.delete(job); reject(new DOMException('已取消', 'AbortError'));
         if (job.batch?.jobs.every(item => item.cancelled || item.delivered)) job.batch.controller.abort();
@@ -67,7 +69,7 @@ export class AiBatcher {
       const first = this.pending[0];
       const foregroundBatch = first !== undefined && this.foregroundKeys.has(first.key);
       const groups = new Map<string | undefined, Job[]>();
-      for (const job of this.pending) if (job.priority === first?.priority && (!foregroundBatch || this.foregroundKeys.has(job.key))) {
+      for (const job of this.pending) if (job.session === first?.session && job.priority === first?.priority && (!foregroundBatch || this.foregroundKeys.has(job.key))) {
         const group = groups.get(job.group) ?? []; group.push(job); groups.set(job.group, group);
       }
       const candidates = [...groups.values()].flatMap(group => group.sort((a, b) => (a.context?.index ?? 0) - (b.context?.index ?? 0)));
@@ -94,7 +96,7 @@ export class AiBatcher {
         };
         const characters = aiEntries(remaining).length;
         const priority = jobs.some(job => job.priority === 'visible' || job.priority === 'visible-batch') ? 'visible-batch' : jobs[0]?.priority ?? 'prefetch';
-        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal => translateAiBatch(remaining, this.ai, signal, preview));
+        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal => translateAiBatch(remaining, this.ai, signal, preview, false, first?.session));
         this.setForeground(this.foregroundKeys);
         try {
           const values = await request.catch((error: unknown) => {

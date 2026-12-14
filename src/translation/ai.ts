@@ -1,3 +1,4 @@
+import { magpieSession } from './magpie-session';
 import type { RedditThreadContext } from '../reddit-context';
 import { measureRequest } from './metrics';
 import { TRANSLATION_PROMPT_VERSION } from './translation-prompt';
@@ -318,7 +319,7 @@ export function translateAi(source: string, ai: AiProfile, signal: AbortSignal, 
   validateAiProfile(ai);
   return translateAiBatch([{ text: source, ...(context ? { context } : {}) }], ai, signal, (_index, text) => onPartial?.(text)).then(values => values[0] ?? '');
 }
-export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, signal: AbortSignal, onPartial?: (index: number, text: string, complete: boolean) => void, nonStream = false): Promise<string[]> {
+export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, signal: AbortSignal, onPartial?: (index: number, text: string, complete: boolean) => void, nonStream = false, session = magpieSession(ai)): Promise<string[]> {
   validateAiProfile(ai);
   const entries = sections.map((section, index) => ({ id: `section_${index}`, text: section.text, before: section.context?.before ?? '', after: section.context?.after ?? '' }));
   const published = new Map<number, StreamedJsonValue>();
@@ -407,7 +408,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
     const options: GmRequestOptions = {
       responseType: nonStream ? 'text' : 'stream', onloadstart: response => { metric.milestone('headers'); if (!nonStream) void consumeStream(response); },
       method: 'POST', url: aiEndpoint(ai), anonymous: true, timeout: 300000,
-      headers: { ...(ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}), 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
+      headers: { ...(session ? { 'X-Magpie-Session': session } : {}), ...(ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}), 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
       data: JSON.stringify(aiRequestBody(ai, sections, !nonStream)),
       onprogress: response => {
         if (response.responseText) metric.milestone('first-byte');
@@ -472,7 +473,7 @@ export function translateAiBatch(sections: readonly AiSection[], ai: AiProfile, 
           const text = responseText.toLowerCase();
           if (!nonStream && !stream.content && [400, 422].includes(response.status)
               && /(?:stream|streaming)/.test(text) && /(?:unsupported|not support|not supported|不支持|invalid|disabled)/.test(text)) {
-            void translateAiBatch(sections, ai, signal, onPartial, true).then(resolve, reject);
+            void translateAiBatch(sections, ai, signal, onPartial, true, session).then(resolve, reject);
             return;
           }
           reject(new Error(`AI 翻译 HTTP ${response.status}`)); return;

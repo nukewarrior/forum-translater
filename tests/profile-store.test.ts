@@ -66,3 +66,11 @@ it('allows AI profiles without an API Key and prevents deleting the only profile
   expect(activeProfile().id).toBe(initial.id);
   expect(store.has(siteKey('profile-key:v1:' + complete.id))).toBe(false);
 });
+
+it('keeps Magpie grouping local to the profile without invalidating cached translations', () => {
+  const profile = upsertProfile(makeProfile('ai', 'Magpie'));
+  const saved = upsertProfile({ ...profile, ai: { ...profile.ai, magpieSession: true } });
+  expect(saved.revision).toBe(profile.revision);
+  expect(listProfiles().profiles.find(item => item.id === saved.id)?.ai.magpieSession).toBe(true);
+  expect(activeProfile().ai.magpieSession).toBeFalsy();
+});

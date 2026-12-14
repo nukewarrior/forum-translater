@@ -5,6 +5,7 @@ import { TabTitle } from './tab-title';
 import { closestContent, contentIdentity, discover, feedTitleLink, isNativeXTranslation, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot, X_POST } from './reddit';
 import { OriginalVisibility } from './original-visibility';
 import { isXSite, loadTranslationOnly, type Kind, type Settings, type TranslationTheme } from './settings';
+import { magpieSession } from './translation/magpie-session';
 import { TranslationService } from './translation/service';
 import { renderTranslationText, TranslationSectionsRenderer, translationBlockNeedsTranslation, translationSectionPlans, translationTextPlan } from './translation/translation-text';
 import { TRANSLATION_PROMPT_VERSION } from './translation/translation-prompt';
@@ -171,6 +172,8 @@ export class RedditRuntime {
     if (this.feedDirty || this.route !== location.href) { this.feed.reconcile(); this.feedDirty = false; }
     if (this.route !== location.href) {
       if (this.onProfileNavigation?.()) return;
+      // A visit with no translation requests still separates two visits to the same URL.
+      if (this.settings.provider === 'ai') magpieSession(this.settings.ai);
       this.tabTitle.reset();
       this.route = location.href; this.translationOnly = loadTranslationOnly();
       // X may keep the feed tree while showing a Post. Do not tear down its

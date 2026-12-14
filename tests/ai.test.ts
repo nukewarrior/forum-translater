@@ -225,6 +225,7 @@ it('uses the HN Responses contract and validates protected placeholders', async 
   expect(await translate('Hello ⟦0⟧', settings, new AbortController().signal)).toBe('你好 ⟦0⟧');
   const options = request.mock.calls[0]?.[0];
   expect(options?.url).toBe('https://example.com/v1/responses');
+  expect(options?.headers).not.toHaveProperty('X-Magpie-Session');
   expect(options?.headers?.Authorization).toBe('Bearer test-only-key');
   if (typeof options?.data !== 'string') throw new Error('Missing JSON request body');
   expect(JSON.parse(options.data)).toMatchObject({ model: 'test-model', stream: true, store: false, reasoning: { effort: 'low' } });
@@ -440,5 +441,38 @@ it.each([false, true])('keeps valid sections only after normal batch completion 
     { status: 'rejected', reason: { message: expect.stringContaining('占位符') } },
   ]);
   expect(request).toHaveBeenCalledOnce();
+  batcher.destroy(); tasks.destroy();
+});
+
+it('keeps queued Responses batches grouped by their original Magpie page and profile', async () => {
+  vi.useFakeTimers();
+  const profile = { ...ai, magpieSession: true };
+  const tasks = new TranslationTaskManager({ maxConcurrent: 4 });
+  const batcher = new AiBatcher(profile, tasks);
+  const titles: string[] = [];
+  vi.stubGlobal('GM_xmlhttpRequest', (options: GmRequestOptions) => {
+    const header = options.headers?.['X-Magpie-Session'] ?? '';
+    titles.push(Buffer.from(header, 'latin1').toString('utf8'));
+    queueMicrotask(() => options.onload?.({ status: 200, responseText: body }));
+    return { abort: vi.fn() };
+  });
+  const signal = new AbortController().signal;
+  const request = (key: string) => batcher.request(key, { text: 'Hello ⟦0⟧' }, 'visible', signal, vi.fn());
+  vi.stubGlobal('location', new URL('https://x.com/home'));
+  const first = request('feed');
+  vi.stubGlobal('location', new URL('https://x.com/OpenAI/status/123?private=secret'));
+  const second = request('post');
+  await vi.advanceTimersByTimeAsync(25);
+  await Promise.all([first, second]);
+  expect(titles).toHaveLength(2);
+  expect(titles[0]).toMatch(/^X · 首页推荐 · /);
+  expect(titles[1]).toMatch(/^X · 推文详情 · @OpenAI · \d\d:\d\d · [a-f0-9]{8}$/);
+  await translateAi('Hello ⟦0⟧', profile, signal);
+  expect(titles[2]).toBe(titles[1]);
+  await translateAi('Hello ⟦0⟧', { ...profile }, signal);
+  expect(titles[3]).not.toBe(titles[1]);
+  vi.stubGlobal('location', new URL('https://www.reddit.com/r/selfhosted/comments/abc/private/'));
+  await translateAi('Hello ⟦0⟧', profile, signal);
+  expect(titles[4]).toMatch(/^Reddit · 帖子详情 · r\/selfhosted · \d\d:\d\d · [a-f0-9]{8}$/);
   batcher.destroy(); tasks.destroy();
 });
