@@ -96,7 +96,10 @@ export class AiBatcher {
         };
         const characters = aiEntries(remaining).length;
         const priority = jobs.some(job => job.priority === 'visible' || job.priority === 'visible-batch') ? 'visible-batch' : jobs[0]?.priority ?? 'prefetch';
-        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal => translateAiBatch(remaining, this.ai, signal, preview, false, first?.session));
+        const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, signal =>
+          first?.session
+            ? translateAiBatch(remaining, this.ai, signal, preview, false, first.session)
+            : translateAiBatch(remaining, this.ai, signal, preview));
         this.setForeground(this.foregroundKeys);
         try {
           const values = await request.catch((error: unknown) => {
