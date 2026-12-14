@@ -3,7 +3,7 @@
 // @name:en      Forum Translator
 // @description:en Translate Reddit and X with multiple translation profiles, OpenAI-compatible APIs, and adjustable typography.
 // @namespace    sunbigfly/forum-translater
-// @version      0.3.8
+// @version      0.3.9
 // @description  Reddit 首页及板块标题双语翻译，支持多翻译 Profile、跨页面缓存及 X 原生布局。
 // @homepageURL  https://github.com/nukewarrior/forum-translater
 // @supportURL   https://github.com/nukewarrior/forum-translater/issues
@@ -419,7 +419,6 @@
     const value = { ...DEFAULTS, fonts: normalizeFonts(raw.fonts), ai: { ...DEFAULTS.ai } };
     value.ai.reasoningEffort = raw.ai?.reasoningEffort === "none" ? "none" : raw.ai?.reasoningEffort === "auto" ? "auto" : "low";
     value.ai.protocol = raw.ai?.protocol === "chat-completions" ? "chat-completions" : "responses";
-    value.ai.magpieSession = raw.ai?.magpieSession === true;
     value.ai.fastMode = raw.ai?.fastMode === true;
     for (const key of ["baseUrl", "apiKey", "model", "prompt"]) if (typeof raw.ai?.[key] === "string") value.ai[key] = raw.ai[key].trim();
     for (const key of ["requestsPerMinute", "tokensPerMinute"]) {
@@ -729,7 +728,6 @@
     return community ? "Reddit · 社区" + suffix : "Reddit · 首页推荐";
   }
   function magpieSession(ai) {
-    if (ai.magpieSession !== true) return;
     const { href, hostname, pathname } = location;
     const current = sessions.get(ai);
     if (current?.route === href) return current.header;
@@ -1612,7 +1610,7 @@
     validateAiProfile(ai);
     return translateAiBatch([{ text: source, ...context ? { context } : {} }], ai, signal, (_index, text) => onPartial?.(text)).then((values) => values[0] ?? "");
   }
-  function translateAiBatch(sections, ai, signal, onPartial, nonStream = false, session = magpieSession(ai)) {
+  function translateAiBatch(sections, ai, signal, onPartial, nonStream = false, session = sections[0]?.session ?? magpieSession(ai)) {
     validateAiProfile(ai);
     const entries = sections.map((section, index) => ({ id: `section_${index}`, text: section.text, before: section.context?.before ?? "", after: section.context?.after ?? "" }));
     const published = /* @__PURE__ */ new Map();
@@ -1726,7 +1724,7 @@
         url: aiEndpoint(ai),
         anonymous: true,
         timeout: 3e5,
-        headers: { ...session ? { "X-Magpie-Session": session } : {}, ...ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}, "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
+        headers: { "X-Magpie-Session": session, ...ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}, "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
         data: JSON.stringify(aiRequestBody(ai, sections, !nonStream)),
         onprogress: (response) => {
           if (response.responseText) metric.milestone("first-byte");
@@ -1917,7 +1915,7 @@
           };
           const characters = aiEntries(remaining).length;
           const priority = jobs.some((job) => job.priority === "visible" || job.priority === "visible-batch") ? "visible-batch" : jobs[0]?.priority ?? "prefetch";
-          const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, (signal) => first?.session ? translateAiBatch(remaining, this.ai, signal, preview, false, first.session) : translateAiBatch(remaining, this.ai, signal, preview));
+          const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, (signal) => translateAiBatch(remaining, this.ai, signal, preview));
           this.setForeground(this.foregroundKeys);
           try {
             const values = await request.catch((error) => {
@@ -3585,8 +3583,6 @@
               ${["auto", "none", "low"].map((value) => `<option value="${value}"${draft.ai.reasoningEffort === value ? " selected" : ""}>${value}</option>`).join("")}
             </select></label>
             <label><input data-field="fastMode" type="checkbox"${draft.ai.fastMode ? " checked" : ""} style="display:inline;width:auto;margin-right:5px">Fast 模式（服务商支持时）</label>
-            <label><input data-field="magpieSession" type="checkbox"${draft.ai.magpieSession ? " checked" : ""} style="display:inline;width:auto;margin-right:5px">Magpie 中文会话标识</label>
-            <div class="ft-muted">按页面分组。请求头会向当前服务发送站点、页面类型、社区名或推文作者、时间和短编号。</div>
           </details>
           <button type="button" data-action="test">测试连接（发送真实短文本请求）</button>
         ` : '<div class="ft-muted">公共翻译服务无需 API Key 与模型配置。</div>'}
@@ -3617,7 +3613,7 @@
         else if (field === "requestsPerMinute") draft.ai.requestsPerMinute = Number(value);
         else if (field === "tokensPerMinute") draft.ai.tokensPerMinute = Number(value);
         else if (field === "reasoningEffort" && ["auto", "low", "none"].includes(String(value))) draft.ai.reasoningEffort = value;
-        else if (field === "fastMode" || field === "magpieSession") draft.ai[field] = Boolean(value);
+        else if (field === "fastMode") draft.ai.fastMode = Boolean(value);
       });
     }
     function save() {
@@ -4556,7 +4552,7 @@ article[data-testid="tweet"] [data-ft-owned="translation"]{height:auto;max-heigh
       runtime = void 0;
       if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache, quota), () => {
         const next = loadSettings();
-        if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision && next.ai.magpieSession === settings.ai.magpieSession) return false;
+        if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision) return false;
         settings = next;
         queueMicrotask(restart);
         return true;
