@@ -3,7 +3,7 @@
 // @name:en      Forum Translator
 // @description:en Translate Reddit and X with multiple translation profiles, OpenAI-compatible APIs, and adjustable typography.
 // @namespace    sunbigfly/forum-translater
-// @version      0.3.7
+// @version      0.3.8
 // @description  Reddit 首页及板块标题双语翻译，支持多翻译 Profile、跨页面缓存及 X 原生布局。
 // @homepageURL  https://github.com/nukewarrior/forum-translater
 // @supportURL   https://github.com/nukewarrior/forum-translater/issues
@@ -419,6 +419,7 @@
     const value = { ...DEFAULTS, fonts: normalizeFonts(raw.fonts), ai: { ...DEFAULTS.ai } };
     value.ai.reasoningEffort = raw.ai?.reasoningEffort === "none" ? "none" : raw.ai?.reasoningEffort === "auto" ? "auto" : "low";
     value.ai.protocol = raw.ai?.protocol === "chat-completions" ? "chat-completions" : "responses";
+    value.ai.magpieSession = raw.ai?.magpieSession === true;
     value.ai.fastMode = raw.ai?.fastMode === true;
     for (const key of ["baseUrl", "apiKey", "model", "prompt"]) if (typeof raw.ai?.[key] === "string") value.ai[key] = raw.ai[key].trim();
     for (const key of ["requestsPerMinute", "tokensPerMinute"]) {
@@ -708,6 +709,36 @@
       this.wrappers.clear();
     }
   };
+
+  // src/translation/magpie-session.ts
+  var sessions = /* @__PURE__ */ new WeakMap();
+  function pageLabel(host, path) {
+    if (isXSite(host)) {
+      const post = /^\/([a-zA-Z0-9_]{1,15})\/status\/\d+/.exec(path);
+      if (post && post[1] !== "i") return "X · 推文详情 · @" + post[1];
+      if (/^\/i\/(?:web\/)?status\//.test(path)) return "X · 推文详情";
+      if (/^\/search\/?$/.test(path)) return "X · 搜索";
+      if (/^\/explore(?:\/|$)/.test(path)) return "X · 探索";
+      if (/^\/(?:home\/?)?$/.test(path)) return "X · 首页推荐";
+      return "X · 页面翻译";
+    }
+    const community = /^\/r\/([a-zA-Z0-9_]{1,32})(?:\/|$)/.exec(path)?.[1];
+    const suffix = community ? " · r/" + community : "";
+    if (/^\/(?:r\/[^/]+\/)?comments\//.test(path)) return "Reddit · 帖子详情" + suffix;
+    if (/^\/(?:r\/[^/]+\/)?search\/?$/.test(path)) return "Reddit · 搜索" + suffix;
+    return community ? "Reddit · 社区" + suffix : "Reddit · 首页推荐";
+  }
+  function magpieSession(ai) {
+    if (ai.magpieSession !== true) return;
+    const { href, hostname, pathname } = location;
+    const current = sessions.get(ai);
+    if (current?.route === href) return current.header;
+    const time = (/* @__PURE__ */ new Date()).toTimeString().slice(0, 5);
+    const title = pageLabel(hostname, pathname) + " · " + time + " · " + crypto.randomUUID().slice(0, 8);
+    const header = String.fromCharCode(...new TextEncoder().encode(title));
+    sessions.set(ai, { route: href, header });
+    return header;
+  }
 
   // src/translation/retry.ts
   function retryableTranslationError(error) {
@@ -1581,7 +1612,7 @@
     validateAiProfile(ai);
     return translateAiBatch([{ text: source, ...context ? { context } : {} }], ai, signal, (_index, text) => onPartial?.(text)).then((values) => values[0] ?? "");
   }
-  function translateAiBatch(sections, ai, signal, onPartial, nonStream = false) {
+  function translateAiBatch(sections, ai, signal, onPartial, nonStream = false, session = magpieSession(ai)) {
     validateAiProfile(ai);
     const entries = sections.map((section, index) => ({ id: `section_${index}`, text: section.text, before: section.context?.before ?? "", after: section.context?.after ?? "" }));
     const published = /* @__PURE__ */ new Map();
@@ -1695,7 +1726,7 @@
         url: aiEndpoint(ai),
         anonymous: true,
         timeout: 3e5,
-        headers: { ...ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}, "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
+        headers: { ...session ? { "X-Magpie-Session": session } : {}, ...ai.apiKey.trim() ? { Authorization: `Bearer ${ai.apiKey.trim()}` } : {}, "Content-Type": "application/json", Accept: "text/event-stream, application/json" },
         data: JSON.stringify(aiRequestBody(ai, sections, !nonStream)),
         onprogress: (response) => {
           if (response.responseText) metric.milestone("first-byte");
@@ -1750,7 +1781,7 @@
             if (response.status < 200 || response.status >= 300) {
               const text = responseText.toLowerCase();
               if (!nonStream && !stream.content && [400, 422].includes(response.status) && /(?:stream|streaming)/.test(text) && /(?:unsupported|not support|not supported|不支持|invalid|disabled)/.test(text)) {
-                void translateAiBatch(sections, ai, signal, onPartial, true).then(resolve, reject);
+                void translateAiBatch(sections, ai, signal, onPartial, true, session).then(resolve, reject);
                 return;
               }
               reject(new Error(`AI 翻译 HTTP ${response.status}`));
@@ -1831,7 +1862,7 @@
           reject(new DOMException("已取消", "AbortError"));
           return;
         }
-        const job = { ...section, key, priority, signal, partial, resolve, reject, cleanup: () => signal.removeEventListener("abort", abort), cancelled: false, delivered: false };
+        const job = { ...section, session: magpieSession(this.ai), key, priority, signal, partial, resolve, reject, cleanup: () => signal.removeEventListener("abort", abort), cancelled: false, delivered: false };
         const abort = () => {
           job.cancelled = true;
           job.cleanup();
@@ -1857,7 +1888,7 @@
         const first = this.pending[0];
         const foregroundBatch = first !== void 0 && this.foregroundKeys.has(first.key);
         const groups = /* @__PURE__ */ new Map();
-        for (const job of this.pending) if (job.priority === first?.priority && (!foregroundBatch || this.foregroundKeys.has(job.key))) {
+        for (const job of this.pending) if (job.session === first?.session && job.priority === first?.priority && (!foregroundBatch || this.foregroundKeys.has(job.key))) {
           const group = groups.get(job.group) ?? [];
           group.push(job);
           groups.set(job.group, group);
@@ -1886,7 +1917,7 @@
           };
           const characters = aiEntries(remaining).length;
           const priority = jobs.some((job) => job.priority === "visible" || job.priority === "visible-batch") ? "visible-batch" : jobs[0]?.priority ?? "prefetch";
-          const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, (signal) => translateAiBatch(remaining, this.ai, signal, preview));
+          const request = this.tasks.request({ key: batch.key, serviceKey: `ai:${normalizeAiBaseUrl(this.ai.baseUrl)}:${this.ai.model}`, priority, signal: batch.controller.signal, quota: this.ai, estimatedTokens: Math.ceil((characters + this.ai.prompt.length + 400) * 1.5) }, (signal) => first?.session ? translateAiBatch(remaining, this.ai, signal, preview, false, first.session) : translateAiBatch(remaining, this.ai, signal, preview));
           this.setForeground(this.foregroundKeys);
           try {
             const values = await request.catch((error) => {
@@ -2666,6 +2697,7 @@
       }
       if (this.route !== location.href) {
         if (this.onProfileNavigation?.()) return;
+        if (this.settings.provider === "ai") magpieSession(this.settings.ai);
         this.tabTitle.reset();
         this.route = location.href;
         this.translationOnly = loadTranslationOnly();
@@ -3553,6 +3585,8 @@
               ${["auto", "none", "low"].map((value) => `<option value="${value}"${draft.ai.reasoningEffort === value ? " selected" : ""}>${value}</option>`).join("")}
             </select></label>
             <label><input data-field="fastMode" type="checkbox"${draft.ai.fastMode ? " checked" : ""} style="display:inline;width:auto;margin-right:5px">Fast 模式（服务商支持时）</label>
+            <label><input data-field="magpieSession" type="checkbox"${draft.ai.magpieSession ? " checked" : ""} style="display:inline;width:auto;margin-right:5px">Magpie 中文会话标识</label>
+            <div class="ft-muted">按页面分组。请求头会向当前服务发送站点、页面类型、社区名或推文作者、时间和短编号。</div>
           </details>
           <button type="button" data-action="test">测试连接（发送真实短文本请求）</button>
         ` : '<div class="ft-muted">公共翻译服务无需 API Key 与模型配置。</div>'}
@@ -3583,7 +3617,7 @@
         else if (field === "requestsPerMinute") draft.ai.requestsPerMinute = Number(value);
         else if (field === "tokensPerMinute") draft.ai.tokensPerMinute = Number(value);
         else if (field === "reasoningEffort" && ["auto", "low", "none"].includes(String(value))) draft.ai.reasoningEffort = value;
-        else if (field === "fastMode") draft.ai.fastMode = Boolean(value);
+        else if (field === "fastMode" || field === "magpieSession") draft.ai[field] = Boolean(value);
       });
     }
     function save() {
@@ -4522,7 +4556,7 @@ article[data-testid="tweet"] [data-ft-owned="translation"]{height:auto;max-heigh
       runtime = void 0;
       if (settings.enabled) runtime = new RedditRuntime(settings, new TranslationService(settings, cache, quota), () => {
         const next = loadSettings();
-        if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision) return false;
+        if (next.profileId === settings.profileId && next.profileRevision === settings.profileRevision && next.ai.magpieSession === settings.ai.magpieSession) return false;
         settings = next;
         queueMicrotask(restart);
         return true;
