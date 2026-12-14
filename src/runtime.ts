@@ -2,7 +2,7 @@ import { redditContext } from './reddit-context';
 import { xParagraphs } from './x-paragraphs';
 import { FeedDeduplicator } from './feed-deduplicator';
 import { TabTitle } from './tab-title';
-import { closestContent, contentIdentity, discover, feedTitleLink, isNativeXTranslation, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot, X_POST } from './reddit';
+import { closestContent, contentIdentity, contentSelector, discover, feedTitleLink, isNativeXTranslation, isReadable, isRedditFeedTitle, OWNED, sourceSnapshot, X_POST } from './reddit';
 import { OriginalVisibility } from './original-visibility';
 import { isXSite, loadTranslationOnly, type Kind, type Settings, type TranslationTheme } from './settings';
 import { magpieSession } from './translation/magpie-session';
@@ -10,6 +10,8 @@ import { TranslationService } from './translation/service';
 import { renderTranslationText, TranslationSectionsRenderer, translationBlockNeedsTranslation, translationSectionPlans, translationTextPlan } from './translation/translation-text';
 import { TRANSLATION_PROMPT_VERSION } from './translation/translation-prompt';
 import { isOwnedMutation } from './dom-mutations';
+// A profile change can restart the runtime while the old listing is still mounted.
+const feedTitles = new WeakSet<HTMLElement>();
 interface Entry {
   titleRetry?: HTMLButtonElement;
   element: HTMLElement; kind: Kind; feedTitle: boolean; box: HTMLElement | null; controller: AbortController | null;
@@ -77,6 +79,7 @@ export class RedditRuntime {
     this.mutations.observe(document.body, { childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['hidden', 'collapsed', 'aria-hidden', 'aria-expanded', 'open', 'class', 'style', 'slot', 'id', 'thingid', 'post-id', 'data-post-id', 'data-fullname', 'permalink', 'content-href', 'href', 'lang', 'data-testid'] });
     document.addEventListener('visibilitychange', this.onVisibility);
+    if (!isXSite()) window.addEventListener('click', this.onFeedTitleClick, true);
     document.addEventListener('click', this.onCommentExpansion, true);
     document.addEventListener('toggle', this.onCommentExpansion, true);
     window.addEventListener('popstate', this.onRoute);
@@ -126,6 +129,17 @@ export class RedditRuntime {
     entry.sourceSignature ??= sourceSnapshot(entry.element).innerHTML;
     return entry.sourceSignature === entry.signature;
   }
+  private onFeedTitleClick = (event: MouseEvent): void => {
+    if (event.defaultPrevented || event.button !== 0 || !event.detail
+      || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.composedPath().find(node => node instanceof HTMLAnchorElement);
+    if (!(link instanceof HTMLAnchorElement) || !isRedditFeedTitle(link)
+      || !(link.closest(contentSelector('title')) || link.matches('a.ft-feed-title[data-ft-owned="translation"]'))
+      || feedTitleLink(link) !== link) return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.open(link.href, '_blank', 'noopener,noreferrer');
+  };
   private onCommentExpansion = (event: Event): void => {
     // Reddit's expansion controls can live in shadow DOM; use the composed path.
     for (const node of event.composedPath()) {
@@ -204,6 +218,10 @@ export class RedditRuntime {
         if (isInactiveXBackground(candidate.element)) continue;
         const { kind } = candidate;
         const feedTitle = kind === 'title' && isRedditFeedTitle(candidate.element);
+        // Reddit updates the URL before detaching the listing. Remember even
+        // disabled titles so the detail switch cannot pick up the old cards.
+        if (feedTitle) feedTitles.add(candidate.element);
+        else if (feedTitles.has(candidate.element) && /\/comments\//i.test(location.pathname)) continue;
         if (feedTitle ? !this.settings.redditFeedTitle : !this.settings[kind]) continue;
         const known = this.entries.get(candidate.element);
         if (/^zh(?:-|$)/i.test(candidate.element.lang) || isNativeXTranslation(candidate.element)) {
@@ -507,6 +525,7 @@ export class RedditRuntime {
 
   destroy(): void {
     this.destroyed = true; clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined; this.tabTitle.destroy(); this.feed.reset(); this.mutations.disconnect(); this.nearObserver.disconnect(); this.visibleObserver.disconnect();
+    window.removeEventListener('click', this.onFeedTitleClick, true);
     document.removeEventListener('click', this.onCommentExpansion, true);
     document.removeEventListener('toggle', this.onCommentExpansion, true);
     document.removeEventListener('visibilitychange', this.onVisibility); window.removeEventListener('popstate', this.onRoute);

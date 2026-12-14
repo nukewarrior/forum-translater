@@ -39,6 +39,39 @@ it('keeps Reddit feed titles off by default while allowing detail titles indepen
   expect(Observer.instances[0]?.targets.has(title())).toBe(false);
 });
 
+it('ignores retained listing titles while the detail route mounts', async () => {
+  const route = { hostname: 'www.reddit.com', pathname: '/r/test/', href: 'https://www.reddit.com/r/test/' };
+  vi.stubGlobal('location', route);
+  document.body.innerHTML = '<shreddit-post><a slot="title" href="/comments/a/">First post</a></shreddit-post>'
+    + '<shreddit-post><a slot="title" href="/comments/b/">Second post</a></shreddit-post>';
+  runtime = new RedditRuntime({ ...service.settings, title: true, redditFeedTitle: false }, service);
+  route.pathname = '/r/test/comments/a/post/';
+  route.href = 'https://www.reddit.com' + route.pathname;
+  window.dispatchEvent(new PopStateEvent('popstate'));
+  await settle();
+  expect(Observer.instances[0]?.targets.size).toBe(0);
+  document.body.insertAdjacentHTML('beforeend', '<shreddit-post post-id="a"><h1>First post</h1></shreddit-post>');
+  await settle();
+  expect([...(Observer.instances[0]?.targets ?? [])]).toEqual([document.querySelector('h1')]);
+});
+
+it('opens only plain feed title clicks in a new tab even with feed translation off', () => {
+  vi.stubGlobal('location', { hostname: 'www.reddit.com', pathname: '/r/test/', href: 'https://www.reddit.com/r/test/' });
+  const url = 'https://www.reddit.com/r/test/comments/first/hello/';
+  title().setAttribute('href', url);
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  runtime = new RedditRuntime({ ...service.settings, redditFeedTitle: false }, service);
+  const click = (ctrlKey: boolean) => new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ctrlKey });
+  const native = vi.fn((event: Event) => event.preventDefault());
+  title().addEventListener('click', native);
+  expect(title().dispatchEvent(click(false))).toBe(false);
+  expect(native).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalledWith(url, '_blank', 'noopener,noreferrer');
+  title().dispatchEvent(click(true));
+  expect(native).toHaveBeenCalledOnce();
+  expect(open).toHaveBeenCalledOnce();
+});
+
 it.each(['/', '/r/test/'])('translates wrapped feed titles on %s without observing the layoutless wrapper', async pathname => {
   vi.stubGlobal('location', { hostname: 'www.reddit.com', pathname, href: 'https://www.reddit.com' + pathname });
   document.body.innerHTML = '<shreddit-post post-id="t3_abc123"><div slot="title" class="contents" style="display:contents"><a slot="title" id="post-title-t3_abc123" href="/r/test/comments/abc123/hello/">Hello world</a></div></shreddit-post>';
@@ -66,6 +99,9 @@ it('keeps English above the Chinese title in default bilingual mode', async () =
   runtime = new RedditRuntime({ ...service.settings, title: false, redditFeedTitle: true, translationOnly: false }, service);
   Observer.instances[0]?.emit(title()); await settle();
   const box = document.querySelector<HTMLAnchorElement>('a[data-ft-owned="translation"].ft-feed-title');
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  box?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+  expect(open).toHaveBeenCalledWith('https://www.reddit.com/r/test/comments/first/hello/', '_blank', 'noopener,noreferrer');
   expect(box?.previousElementSibling).toBe(title());
   expect(title().textContent).toBe('Hello world');
   expect(title().hasAttribute('data-ft-original-hidden')).toBe(false);
